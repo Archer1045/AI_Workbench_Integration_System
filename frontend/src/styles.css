@@ -1372,6 +1372,22 @@ body,
   row-gap: 8px;
 }
 
+.prompt-mode-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.prompt-llm-switch {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--w-text-3);
+}
+
 .prompt-layout {
   display: flex;
   flex-direction: column;
@@ -1393,6 +1409,14 @@ body,
   overflow-wrap: anywhere;
   font-size: 13px;
   line-height: 1.6;
+}
+
+/* 反推结果的配置留痕：模式、阈值、模型与耗时，一行小字 */
+.prompt-result-meta {
+  margin-top: 4px;
+  color: #8c8c8c;
+  font-size: 12px;
+  line-height: 1.5;
 }
 
 .records-box {
@@ -1694,6 +1718,15 @@ body,
   border: 1px solid #e5e7eb;
   border-radius: 10px;
   background: #ffffff;
+}
+
+.expression-preset-thumb {
+  width: 100%;
+  aspect-ratio: 2 / 3;
+  object-fit: cover;
+  border-radius: 8px;
+  background: #f3f4f6;
+  display: block;
 }
 
 .expression-preset-card-heading,
@@ -6486,6 +6519,116 @@ body,
 
 
 /* 提示词 Agent 聊天界面（2026-11-06） */
+/* 对话工作台：左对话、右预览；只作用于 chatMode，不改 .prompt-layout 本身 */
+.prompt-chat-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 400px;
+  gap: 12px;
+  align-items: stretch;
+}
+
+.prompt-chat-split > .prompt-chat,
+.prompt-chat-split > .prompt-preview {
+  min-width: 0;
+  min-height: 0;
+}
+
+.prompt-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  height: calc(100vh - 220px);
+  min-height: 520px;
+  border: 1px solid var(--w-border);
+  border-radius: var(--w-radius);
+  background: var(--w-surface);
+  padding: 14px;
+  overflow: auto;
+}
+
+.prompt-preview-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.prompt-preview-head h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.prompt-preview-hint {
+  font-size: 12px;
+  color: var(--w-text-3);
+}
+
+.prompt-preview-stage {
+  flex: 1;
+  min-height: 220px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  border: 1px dashed var(--w-border);
+  border-radius: 8px;
+  padding: 8px;
+}
+
+.prompt-preview-stage img {
+  max-width: 100%;
+  max-height: 62vh;
+  object-fit: contain;
+  border-radius: 6px;
+}
+
+.prompt-preview-meta {
+  display: flex;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--w-text-3);
+}
+
+.prompt-preview-empty {
+  font-size: 12px;
+  color: var(--w-text-3);
+}
+
+@media (max-width: 1280px) {
+  .prompt-chat-split {
+    grid-template-columns: 1fr;
+  }
+  .prompt-preview {
+    height: auto;
+    min-height: 0;
+  }
+  .prompt-preview-stage img {
+    max-height: 46vh;
+  }
+}
+
+.prompt-msg-image {
+  display: block;
+  max-width: 220px;
+  max-height: 220px;
+  margin-top: 6px;
+  border-radius: 8px;
+  border: 1px solid var(--w-border);
+  cursor: zoom-in;
+  object-fit: cover;
+}
+
+.prompt-msg-image-note {
+  margin-top: 6px;
+  padding: 6px 10px;
+  border: 1px dashed var(--w-border);
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--w-text-secondary);
+}
+
 .prompt-chat {
   display: flex;
   flex-direction: column;

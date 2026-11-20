@@ -399,6 +399,97 @@ def _as_string_list(value: object, field: str) -> list[str]:
     return result
 
 
+_VLM_DETAIL_SLOTS = (
+    "appearance",
+    "clothing",
+    "pose_or_action",
+    "expression",
+    "scene",
+    "lighting",
+    "style",
+    "camera",
+    "negative",
+)
+_VLM_DETAIL_MAX_ITEMS = 24
+_VLM_DETAIL_MAX_CHARS = 40
+
+# 服装类型统一表：识别、冲突消解、编辑区与加权共用同一份定义。
+# 键是规范类型，值是该类型可接受的别名（归一化后匹配）。
+_GARMENT_TYPES: dict[str, tuple[str, ...]] = {
+    "bodysuit": ("bodysuit", "body suit", "leotard", "one piece", "one-piece", "jumpsuit", "plugsuit"),
+    "dress": ("dress", "gown", "sundress"),
+    "skirt": ("skirt",),
+    "bikini": ("bikini", "swimsuit", "swimwear", "two piece"),
+    "shirt": ("shirt", "blouse", "t-shirt", "tshirt", "top"),
+    "jacket": ("jacket", "coat", "parka", "blazer", "cardigan"),
+    "uniform": ("uniform", "serafuku"),
+    "lingerie": ("lingerie", "underwear", "bra", "panties", "panty"),
+}
+# 主服装类型：决定整体轮廓，冲突消解与加权只认这些。
+_GARMENT_PRIMARY_TYPES = frozenset({"bodysuit", "dress", "skirt", "bikini", "uniform", "lingerie"})
+_GARMENT_TYPE_WEIGHT = "1.25"
+
+
+def _normalize_garment_type(value: object) -> str:
+    """把任意服装类型写法归一到规范类型；无法识别时返回空串，不抛错。"""
+    if not isinstance(value, str):
+        return ""
+    text = _tag_norm(value)
+    if not text:
+        return ""
+    for canonical, aliases in _GARMENT_TYPES.items():
+        for alias in aliases:
+            norm_alias = _tag_norm(alias)
+            if text == norm_alias:
+                return canonical
+    for canonical, aliases in _GARMENT_TYPES.items():
+        for alias in aliases:
+            norm_alias = _tag_norm(alias)
+            if len(norm_alias) > 3 and _tag_in_text(norm_alias, text):
+                return canonical
+    return ""
+
+
+
+def _clean_detail_items(value: object) -> list[str]:
+    """清洗 details 的单个槽位：非列表、嵌套对象、超长项一律丢弃，不抛错。"""
+    if isinstance(value, str):
+        parts = re.split(r"[,，;；\n]", value)
+    elif isinstance(value, list):
+        parts = value
+    else:
+        return []
+    result: list[str] = []
+    for part in parts:
+        if not isinstance(part, str):
+            continue
+        text = part.strip()
+        if not text or len(text) > _VLM_DETAIL_MAX_CHARS:
+            continue
+        if text not in result:
+            result.append(text)
+        if len(result) >= _VLM_DETAIL_MAX_ITEMS:
+            break
+    return result
+
+
+def _normalize_vlm_details(data: dict) -> dict:
+    """宽容解析 details：缺失或非 dict 返回空槽位，任何情况都不让反推失败。"""
+    raw = data.get("details")
+    if not isinstance(raw, dict):
+        raw = {}
+    slots = {slot: _clean_detail_items(raw.get(slot)) for slot in _VLM_DETAIL_SLOTS}
+    slots["palette"] = _clean_detail_items(raw.get("palette"))
+    slots["garment_type"] = _normalize_garment_type(raw.get("garment_type"))
+    return slots
+
+
+def _empty_details() -> dict:
+    details = {slot: [] for slot in (*_VLM_DETAIL_SLOTS, "palette")}
+    details["garment_type"] = ""
+    return details
+
+
 def _normalize_vlm_result(data: dict) -> dict:
     if not isinstance(data, dict):
         raise ValueError("输出不是 JSON 对象")
@@ -449,6 +540,7 @@ def _normalize_vlm_result(data: dict) -> dict:
         "contact": contact,
         "rating": rating,
         "tags": tags,
+        "details": _normalize_vlm_details(data),
     }
 
 
@@ -887,6 +979,7 @@ def image_to_prompt(
             "description": "",
             "prompt": ", ".join(tags),
             "filename": filename,
+            "details": _empty_details(),
             "analysis": {
                 "mode": "wd14",
                 "model_label": wd14_result["model"],
@@ -931,10 +1024,540 @@ def _wd14_rating(wd14_result: dict) -> str:
 
 
 def _merge_wd14_tags(result: dict, wd14_result: dict) -> str:
-    """把 WD14 的客观标签并入 VLM 提示词：WD14 标签在前，VLM 独有标签补充在后。"""
+    """把结构化 details 转成分槽标签，再与 WD14、VLM 标签合并；slot_tags 回填到结果里。"""
     vlm_tags = [tag.strip() for tag in str(result.get("prompt") or "").split(",") if tag.strip()]
-    merged = _dedupe_tags([*wd14_result["tags"], *vlm_tags])[:_MAX_PROMPT_TAGS]
-    return ", ".join(merged)
+    details = result.get("details") or _empty_details()
+    rating = str((result.get("analysis") or {}).get("rating") or "sfw")
+    slot_tags = _describe_to_tags(details, wd14_result["tags"], rating)
+    details, slot_tags = _apply_content_policy(details, slot_tags)
+    result["details"] = details
+    result["slot_tags"] = slot_tags
+    return _merge_all_tags(slot_tags, wd14_result["tags"], vlm_tags, details)
+
+
+_SLOT_TAG_KEYS = (
+    "quality",
+    "appearance",
+    "clothing",
+    "pose_or_action",
+    "expression",
+    "scene",
+    "lighting",
+    "style",
+    "camera",
+    "negative",
+)
+# 组装时的实际输出顺序：角色先验会压过服装描述，所以服装结构排在角色身份/外貌之前
+# （2026-11-17 同 seed 对照：服装前置 + 角色词后置可同时保住两者）。
+_SLOT_RENDER_ORDER = (
+    "quality",
+    "camera",
+    "clothing",
+    "appearance",
+    "pose_or_action",
+    "expression",
+    "scene",
+    "lighting",
+    "style",
+)
+_SLOT_TAG_MAX_PER_SLOT = 10
+_SLOT_PLACEHOLDER_TAGS = frozenset(
+    {
+        "unknown",
+        "none",
+        "neutral",
+        "soft",
+        "anime",
+        "plain",
+        "simple background",
+        "simple",
+        "undefined",
+        "n/a",
+        "no explicit content",
+        "explicit content",
+        "no explicit",
+        "safe",
+    }
+)
+# quality 槽只认质量词；画面主色 theme 一律归 style（2026-11-17 实测模型会把 theme 放进 quality）
+_QUALITY_TAG_WORDS = frozenset(
+    {
+        "masterpiece",
+        "best quality",
+        "high quality",
+        "highres",
+        "absurdres",
+        "ultra detailed",
+        "very detailed",
+        "detailed",
+        "official art",
+    }
+)
+_THEME_TAG_RE = re.compile(r"^[a-z ]+ theme$")
+# theme 标签只对标准颜色词生效，避免出现 blonde theme、skin theme 这类无效标签。
+_THEME_COLORS = frozenset(
+    {
+        "blue", "white", "black", "red", "pink", "purple", "green",
+        "yellow", "orange", "brown", "grey", "gray", "gold", "silver",
+    }
+)
+_SCENE_OBJECT_WORDS = (
+    "bed",
+    "bedroom",
+    "couch",
+    "sofa",
+    "floor",
+    "wall",
+    "room",
+    "chair",
+    "window",
+    "table",
+    "piano",
+    "shower",
+    "bath",
+    "curtain",
+)
+_ACTION_TAG_MARKERS = (
+    "arms up",
+    "arm up",
+    "standing",
+    "sitting",
+    "lying",
+    "kneeling",
+    "leaning",
+    "looking at viewer",
+    "looking back",
+)
+_BREAST_TAGS = ("large breast", "medium breast", "small breast")
+_COUNT_TAG_PATTERN = re.compile(
+    r"^(?:solo|multiple\s+(?:girl|boy|other|person|people)|\d+\s*(?:girl|boy|other|person|people))$"
+)
+
+
+def _singular(word: str) -> str:
+    if len(word) > 3 and word.endswith("s") and not word.endswith(("ss", "us", "is")):
+        return word[:-1]
+    return word
+
+
+def _tag_norm(text: str) -> str:
+    """标签与证据归一化：小写、下划线/短横转空格、去复数、压空白。"""
+    value = str(text or "").strip().lower().replace("_", " ").replace("-", " ")
+    value = re.sub(r"\s+", " ", value)
+    return " ".join(_singular(word) for word in value.split())
+
+
+def _tag_in_text(tag: str, text: str) -> bool:
+    """按完整词边界判断，禁止裸子串（lace 不能匹配 necklace）。"""
+    norm_tag = _tag_norm(tag)
+    if not norm_tag:
+        return False
+    pattern = r"(?<![a-z0-9])" + re.escape(norm_tag) + r"(?![a-z0-9])"
+    return re.search(pattern, _tag_norm(text)) is not None
+
+
+def _is_ascii_tag(text: str) -> bool:
+    """Danbooru 标签必须是 ASCII；中文短语交给模型翻译，不能原样进提示词。"""
+    value = str(text or "").strip()
+    return bool(value) and all(32 <= ord(char) < 127 for char in value)
+
+
+def _tag_grounded(tag: str, evidence: str, palette_text: str = "") -> bool:
+    """标签必须整体有依据：主题色只认 palette，其余要求标签实词全部出现在 evidence 里。"""
+    norm_tag = _tag_norm(tag)
+    if not norm_tag:
+        return False
+    if _THEME_TAG_RE.match(norm_tag):
+        color = norm_tag[: -len(" theme")].strip()
+        return bool(color) and color in set(_tag_norm(palette_text).split())
+    if not _is_ascii_tag(evidence):
+        # 证据是中文原文时，只要它确实出现在详情池里（上游已校验），翻译由标签模型负责。
+        return True
+    tag_words = {word for word in norm_tag.split() if len(word) > 2}
+    if not tag_words:
+        return False
+    evidence_words = set(_tag_norm(evidence).split())
+    return tag_words <= evidence_words
+
+
+def _verify_slot_tags(slot_tags: dict, details: dict) -> dict:
+    """丢弃没有原文依据的分槽标签，防止描述转标签时编造。"""
+    pools = {slot: " ;; ".join(details.get(slot) or []) for slot in _VLM_DETAIL_SLOTS}
+    pools["palette"] = " ;; ".join(details.get("palette") or [])
+    verified: dict[str, list[dict]] = {}
+    for slot in _SLOT_TAG_KEYS:
+        items = slot_tags.get(slot)
+        if not isinstance(items, list):
+            items = []
+        kept: list[dict] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            tag = str(item.get("tag") or "").strip()
+            evidence = str(item.get("evidence") or "").strip()
+            source = str(item.get("source") or slot).strip()
+            if not tag or not evidence:
+                continue
+            if not _is_ascii_tag(tag):
+                continue
+            if _tag_norm(tag) in _SLOT_PLACEHOLDER_TAGS:
+                continue
+            haystack = pools.get(source)
+            if not haystack:
+                continue
+            if evidence not in haystack and not _tag_in_text(evidence, haystack):
+                continue
+            if not _tag_grounded(tag, evidence, pools.get("palette", "")):
+                continue
+            kept.append({"tag": tag, "source": source, "evidence": evidence})
+        verified[slot] = kept[:_SLOT_TAG_MAX_PER_SLOT]
+    return verified
+
+
+def _backfill_slot_tags(slot_tags: dict, details: dict) -> dict:
+    """模型漏掉的 details 项按原文补成标签，保证编辑过的描述不丢。"""
+    covered: set[str] = set()
+    for items in slot_tags.values():
+        for item in items:
+            covered.update(_tag_norm(item.get("tag") or "").split())
+    for slot in ("appearance", "clothing", "pose_or_action", "expression", "scene", "lighting", "style"):
+        items = list(slot_tags.get(slot) or [])
+        for phrase in details.get(slot) or []:
+            norm_phrase = _tag_norm(phrase)
+            # unknown、soft、anime 这类无信息量占位词不能补成标签，否则会稀释真正的约束。
+            if not norm_phrase or norm_phrase in _SLOT_PLACEHOLDER_TAGS:
+                continue
+            # 中文短语不能直接当 Danbooru 标签，翻译交给标签模型，补不回英文就宁可不补。
+            if not _is_ascii_tag(phrase):
+                continue
+            words = [word for word in norm_phrase.split() if len(word) > 2]
+            if not words or all(word in covered for word in words):
+                continue
+            if len(items) >= _SLOT_TAG_MAX_PER_SLOT:
+                break
+            items.append({"tag": str(phrase).strip().lower(), "source": slot, "evidence": phrase})
+            covered.update(words)
+        slot_tags[slot] = items
+    return slot_tags
+
+
+def _apply_slot_rules(slot_tags: dict) -> dict:
+    """槽位归属修正：主题色归 style、quality 只留质量词、场景物件不进 clothing。"""
+    style = list(slot_tags.get("style") or [])
+    quality: list[dict] = []
+    for item in slot_tags.get("quality") or []:
+        norm = _tag_norm(item.get("tag") or "")
+        if _THEME_TAG_RE.match(norm) and norm.split(" ")[0] in _THEME_COLORS:
+            style.append(item)
+        elif norm in _QUALITY_TAG_WORDS:
+            quality.append(item)
+    slot_tags["quality"] = quality
+    slot_tags["style"] = style[:_SLOT_TAG_MAX_PER_SLOT]
+    clothing: list[dict] = []
+    for item in slot_tags.get("clothing") or []:
+        norm = _tag_norm(item.get("tag") or "")
+        if any(
+            re.search(r"(?<![a-z0-9])" + word + r"(?![a-z0-9])", norm)
+            for word in _SCENE_OBJECT_WORDS
+        ):
+            continue
+        clothing.append(item)
+    slot_tags["clothing"] = clothing
+    return slot_tags
+
+
+def _describe_to_tags(
+    details: dict,
+    wd14_tags: list[str] | None = None,
+    rating: str = "sfw",
+) -> dict:
+    """把结构化 details 转成分槽标签，每个标签都带来源槽位和原文证据。"""
+    slots = {slot: list(details.get(slot) or []) for slot in (*_VLM_DETAIL_SLOTS, "palette")}
+    garment_type = str(details.get("garment_type") or "")
+    if garment_type and not any(slots.values()):
+        # 只填了服装类型时，把它当作 clothing 事实走正常转译，避免提前返回空结果。
+        slots["clothing"] = [garment_type]
+    if not any(slots.values()):
+        return {slot: [] for slot in _SLOT_TAG_KEYS}
+    garment_type = str(details.get("garment_type") or "")
+    detail_json = json.dumps(slots, ensure_ascii=False)
+    garment_hint = (
+        f"用户指定的服装类型：{garment_type}。clothing 必须包含与它对应的类型标签（如 {garment_type}），"
+        f"不得输出与它矛盾的类型（如同时出现 bikini、swimsuit、leotard）。\n"
+        if garment_type
+        else ""
+    )
+    wd14_text = ", ".join(wd14_tags or []) or "（无）"
+    prompt = (
+        "你是 Danbooru 标签生成器。下面是一张图的结构化事实（可能是英文或中文短语，按槽位分组）和本地标签器给出的客观标签。\n"
+        f"结构化事实：{detail_json}\n"
+        f"本地标签器标签：{wd14_text}\n"
+        f"{garment_hint}"
+        "要求：\n"
+        "1. 只输出 JSON 对象，键固定为 quality、appearance、clothing、pose_or_action、expression、scene、lighting、style、camera、negative。\n"
+        "2. 每个值是数组，元素形如 {\"tag\":\"英文 Danbooru 标签\",\"source\":\"取自哪个槽位\",\"evidence\":\"该槽位里原样复制的一个短语\"}。\n"
+        "3. evidence 必须从对应槽位原样复制，不得改写、翻译或自己编造；找不到依据就不要输出该标签。输入短语是中文时，evidence 原样复制中文，tag 必须写成对应的英文翻译。\n"
+        "4. 画面主色必须落成 blue theme、white theme 这类主题标签（放在 style），来源写 palette 槽位；quality 只放质量词（masterpiece、best quality 等），不要把主题色放进 quality。\n"
+        "5. clothing 必须先用一个服装类型词定调（bodysuit、one-piece、leotard、dress、skirt、bikini、shirt、jacket、coat），再写材质（lace、sheer、leather、silk）、颜色和装饰（ribbon、buckle、ornament、frills）；类型词必须取自 clothing 槽位的原文，不能因为画面像泳装就一律写成 swimsuit。不要输出 demon wings，除非事实里有背后的翼；床、房间、沙发、窗帘等场景物件不要放进 clothing。\n"
+        "10. pose_or_action 必须同时描述身体朝向（facing viewer、three-quarter view、from side、body turned away）和重心（standing、leaning back、leaning forward、sitting、kneeling），不能只写手臂动作。\n"
+        "6. negative 槽位只放画面中明确不存在的常见误判项（如 no wings），没有就给空数组。\n"
+        "7. 标签全部英文，用 Danbooru 常用写法，不要中文，不要解释，不要输出 no explicit content 这类元信息。中文短语只能出现在 evidence 里，绝不能作为 tag 输出。\n"
+        "8. 结构化事实里每一项都必须至少对应一个标签，不得以难以映射成 Danbooru 标签为由丢弃；一个短语包含多个要素时拆成多个标签。"
+        "9. camera 只输出构图标签：景别（full body、cowboy shot、upper body、close-up）、视角（from below、from above、eye level）、主体位置与倾斜（centered、off-center、from side），不要重复 pose_or_action 的肢体动作。"
+    )
+    model = R18_MODEL if rating == "r18" else TEXT_MODEL
+    data: dict = {}
+    for _ in range(2):
+        try:
+            raw = llm.chat(
+                [
+                    {"role": "system", "content": "你是 Danbooru 标签生成器，只输出 JSON。"},
+                    {"role": "user", "content": prompt},
+                ],
+                temperature=0.2,
+                max_tokens=1400,
+                timeout=120,
+                think=False,
+                model=model,
+            )
+            data = extract_json_payload(raw, "object")
+            break
+        except Exception:
+            data = {}
+    if not isinstance(data, dict):
+        data = {}
+    verified = _verify_slot_tags(data, details)
+    result = _apply_slot_rules(_backfill_slot_tags(verified, details))
+    garment = str(details.get("garment_type") or "")
+    if garment:
+        # 用户指定的服装类型必须进标签，即使模型漏写或被证据校验丢弃。
+        clothing = result.get("clothing") or []
+        if not any(_normalize_garment_type(str(item.get("tag") or "")) == garment for item in clothing):
+            clothing.insert(0, {"tag": garment, "source": "garment_type", "evidence": garment})
+            result["clothing"] = clothing
+    return result
+
+
+def _apply_content_policy(details: dict, slot_tags: dict) -> tuple[dict, dict]:
+    """内容过滤：details 各槽位与分槽标签逐项过硬拦截，negative 额外剔除 R18。"""
+    filtered_details: dict[str, object] = {}
+    garment_type = str(details.get("garment_type") or "")
+    filtered_details["garment_type"] = (
+        garment_type if garment_type and not content_filter.is_hard_blocked(garment_type) else ""
+    )
+    for slot in (*_VLM_DETAIL_SLOTS, "palette"):
+        filtered_details[slot] = [
+            item
+            for item in (details.get(slot) or [])
+            if not content_filter.is_hard_blocked(str(item))
+        ]
+    filtered_slots: dict[str, list[dict]] = {}
+    for slot in _SLOT_TAG_KEYS:
+        kept: list[dict] = []
+        for item in slot_tags.get(slot) or []:
+            tag = str(item.get("tag") or "")
+            if not tag or content_filter.is_hard_blocked(tag):
+                continue
+            if slot == "negative" and _is_r18_tag(tag):
+                continue
+            kept.append(item)
+        filtered_slots[slot] = kept
+    return filtered_details, filtered_slots
+
+
+def _count_tag_value(tag: str) -> tuple[int, str] | None:
+    """把人数标签解析成（人数、性别），无法解析时返回 None。"""
+    norm = _tag_norm(tag)
+    if norm == "solo":
+        return 1, "girl"
+    match = re.fullmatch(r"(\d+)\s*(girl|boy|other|person|people)", norm)
+    if match:
+        gender = match.group(2)
+        if gender in ("person", "people"):
+            gender = "other"
+        return int(match.group(1)), gender
+    if norm.startswith("multiple "):
+        gender = norm.split(" ", 1)[1]
+        if gender in ("person", "people"):
+            gender = "other"
+        return 2, gender
+    return None
+
+
+def _resolve_count_tags(tags: list[str]) -> list[str]:
+    """人数标签只保留一组：同性别取最小人数，solo 与多人标签冲突时以 solo 为准。"""
+    parsed: list[tuple[int, str, int, str]] = []
+    for index, tag in enumerate(tags):
+        value = _count_tag_value(tag)
+        if value is None:
+            continue
+        count, gender = value
+        parsed.append((index, _tag_norm(tag), count, gender))
+    if not parsed:
+        return tags
+
+    minimum: dict[str, int] = {}
+    for _, _, count, gender in parsed:
+        minimum[gender] = min(minimum.get(gender, count), count)
+    has_solo = any(norm == "solo" for _, norm, _, _ in parsed)
+
+    dropped: set[int] = set()
+    kept: set[str] = set()
+    for index, norm, count, gender in parsed:
+        if count != minimum[gender]:
+            dropped.add(index)
+            continue
+        if norm == "solo":
+            # solo 是明确的单人断言；数字人数大于 1 时说明标签互相矛盾，保留 solo。
+            if minimum.get("girl", count) > 1:
+                dropped.add(index)
+            continue
+        key = f"{gender}:{count}"
+        if key in kept:
+            dropped.add(index)
+            continue
+        kept.add(key)
+    return [tag for index, tag in enumerate(tags) if index not in dropped]
+
+
+def _merge_all_tags(
+    slot_tags: dict,
+    wd14_tags: list[str],
+    vlm_tags: list[str],
+    details: dict | None = None,
+) -> str:
+    """按槽位顺序合并标签：details 生成 > WD14 > 原 VLM，再按规则消解冲突并截断。"""
+    ordered: list[str] = []
+    for slot in _SLOT_RENDER_ORDER:
+        for item in slot_tags.get(slot) or []:
+            ordered.append(item["tag"])
+    ordered.extend(wd14_tags or [])
+    ordered.extend(vlm_tags or [])
+    merged = _resolve_count_tags(_dedupe_tags(ordered))
+
+    detail_items: list[str] = []
+    for slot in _VLM_DETAIL_SLOTS:
+        detail_items.extend((details or {}).get(slot) or [])
+    raw_detail_text = " ;; ".join(str(item) for item in detail_items)
+    detail_text = _tag_norm(raw_detail_text)
+    # 只有明确写了背后的翼才允许 demon wings；头饰、腰饰这类翼形装饰不算。
+    back_wing = bool(
+        re.search(r"(?<![a-z0-9])(?:back|behind|demon|bat) wing", detail_text)
+        or re.search(r"(?:背着|背后).{0,4}翼", raw_detail_text)
+    )
+    wanted_garment = _normalize_garment_type((details or {}).get("garment_type"))
+    if not wanted_garment:
+        # 没有独立字段时，从 clothing 原文里找主类型；层次词（shirt/jacket）不参与排他。
+        clothing_text = " ;; ".join((details or {}).get("clothing") or [])
+        detail_garment = _normalize_garment_type(clothing_text)
+        if detail_garment in _GARMENT_PRIMARY_TYPES:
+            wanted_garment = detail_garment
+
+    breast_kept = ""
+    garment_kept = ""
+    result: list[str] = []
+    for tag in merged:
+        norm = _tag_norm(tag)
+        if norm in _BREAST_TAGS:
+            if not breast_kept:
+                breast_kept = norm
+                result.append(tag)
+            continue
+        if norm == "demon wing":
+            if not back_wing:
+                continue
+        garment = _normalize_garment_type(tag)
+        if garment:
+            # 用户指定的服装类型优先；只有主类型参与排他，shirt/jacket 等层次词豁免。
+            if wanted_garment and garment != wanted_garment and garment in _GARMENT_PRIMARY_TYPES:
+                continue
+            if garment in _GARMENT_PRIMARY_TYPES:
+                if garment_kept and garment_kept != garment:
+                    continue
+                if garment_kept == garment:
+                    # 同一规范类型的别名或描述变体：保留标签，但不重复加权。
+                    result.append(tag)
+                    continue
+                garment_kept = garment
+                result.append(f"({tag}:{_GARMENT_TYPE_WEIGHT})")
+                continue
+        result.append(tag)
+
+    def priority(tag: str) -> int:
+        norm = _tag_norm(tag)
+        if norm == "solo" or _COUNT_TAG_PATTERN.fullmatch(norm):
+            return 0
+        if _is_r18_tag(tag):
+            return 1
+        if any(marker in norm for marker in _ACTION_TAG_MARKERS):
+            return 2
+        return 3
+
+    head = sorted(
+        [tag for tag in result if priority(tag) < 3],
+        key=lambda tag: priority(tag),
+    )
+    rest = [tag for tag in result if priority(tag) == 3]
+    return ", ".join((head + rest)[:_MAX_PROMPT_TAGS])
+
+
+def validate_caption_details(raw: object) -> dict:
+    """严格校验 from-caption 的 details：槽位必须是字符串数组，类型不对直接报错。"""
+    if not isinstance(raw, dict):
+        raise ValueError("details 必须是对象")
+    allowed = (*_VLM_DETAIL_SLOTS, "palette", "garment_type")
+    unknown = [key for key in raw if key not in allowed]
+    if unknown:
+        raise ValueError(f"details 含未知槽位：{', '.join(map(str, unknown))}")
+    result: dict[str, object] = {}
+    garment_raw = raw.get("garment_type", "")
+    if garment_raw and not isinstance(garment_raw, str):
+        raise ValueError("details.garment_type 必须是字符串")
+    garment = _normalize_garment_type(garment_raw)
+    if garment_raw and not garment:
+        raise ValueError(f"details.garment_type 无法识别：{garment_raw}")
+    result["garment_type"] = garment
+    for slot in (*_VLM_DETAIL_SLOTS, "palette"):
+        value = raw.get(slot, [])
+        if not isinstance(value, list):
+            raise ValueError(f"details.{slot} 必须是字符串数组")
+        items: list[str] = []
+        for item in value:
+            if not isinstance(item, str):
+                raise ValueError(f"details.{slot} 含非字符串项")
+            text = item.strip()
+            if not text:
+                continue
+            if len(text) > _VLM_DETAIL_MAX_CHARS:
+                raise ValueError(f"details.{slot} 的项超过 {_VLM_DETAIL_MAX_CHARS} 字符")
+            items.append(text)
+        if len(items) > _VLM_DETAIL_MAX_ITEMS:
+            raise ValueError(f"details.{slot} 超过 {_VLM_DETAIL_MAX_ITEMS} 项")
+        result[slot] = items
+    if not any(result.values()):
+        raise ValueError("details 至少要有一个槽位有内容")
+    return result
+
+
+def from_caption(
+    details: dict,
+    wd14_tags: list[str] | None = None,
+    rating: str = "sfw",
+) -> dict:
+    """手写或修改后的结构化描述重新出标签，不重跑视觉模型。"""
+    validated = validate_caption_details(details)
+    filtered_details, _ = _apply_content_policy(validated, {})
+    if not any(filtered_details.get(slot) for slot in (*_VLM_DETAIL_SLOTS, "palette")) and not filtered_details.get(
+        "garment_type"
+    ):
+        raise ValueError("details 全部被内容策略拦截，未调用标签模型")
+    slots = _describe_to_tags(filtered_details, wd14_tags or [], rating)
+    _, filtered_slots = _apply_content_policy(filtered_details, slots)
+    return {
+        "details": filtered_details,
+        "slot_tags": filtered_slots,
+        "prompt": _merge_all_tags(filtered_slots, wd14_tags or [], [], filtered_details),
+    }
 
 
 def _image_to_prompt_vlm(image_bytes: bytes, filename: str = "image.png") -> dict:
@@ -953,8 +1576,23 @@ def _image_to_prompt_vlm(image_bytes: bytes, filename: str = "image.png") -> dic
         '"actions":["画面中具体可见的动作或体位"],'
         '"contact":["人物之间的具体接触关系；没有则空数组"],'
         '"rating":"sfw/suggestive/r18/unknown",'
-        '"tags":["英文 Danbooru 标签"]}。\n'
+        '"tags":["英文 Danbooru 标签"],'
+        '"details":{"garment_type":"服装类型，只能填 bodysuit、dress、skirt、bikini、shirt、jacket、uniform、lingerie 之一，看不清就填空字符串",'
+        '"palette":["画面主色的英文颜色词，如 blue、white、black，至少一个"],'
+        '"appearance":["发型、发色、瞳色、体型等可见外观的英文短语"],'
+        '"clothing":["服装、配饰、材质及其颜色的英文短语"],'
+        '"pose_or_action":["姿势或动作的英文短语"],'
+        '"expression":["表情的英文短语"],'
+        '"scene":["场景与背景的英文短语"],'
+        '"lighting":["光线与氛围的英文短语"],'
+        '"style":["画风的英文短语"],'
+        '"camera":["镜头、视角、景别与构图的英文短语，如 cowboy shot、from below、upper body、full body、close-up、centered composition"],'
+        '"negative":["画面中明确不存在、容易被误判的项，可为空数组"]}}。\n'
         "description 用中文；tags 必须全部是英文 Danbooru 标签，禁止中文标签；tags 去重且至少包含人物数量、可见场景和全部明确 R18 标签。"
+        "details 只写画面中可见的事实：palette 必须给出至少一个英文颜色词（如 blue、white），其他槽位是英文短语，每个槽位最多 24 项、每项不超过 40 个字符，不要写看不到的内容。"
+        "garment_type 判断整件衣服的结构：有胯部连接、上下连成一件的写 bodysuit（即使露肤度高）；分体式上衣下裙写 shirt 加 skirt；泳装写 bikini；看不准时留空。不要因为它像泳装就一律写 bikini。"
+        "scene、lighting、style 只写具体的场景元素、光线方向或画风特征；无法确认时留空数组，不要写 unknown、soft、anime 这类无信息量的占位词。"
+        "camera 必须描述构图本身：景别（full body / cowboy shot / upper body / close-up）、视角（from below / from above / eye level）、主体位置（centered / off-center）与倾斜，不要重复 pose_or_action 的肢体动作。"
         "不要输出 female、male、multiple boys、multiple girls、intimate interaction 等低信息量或与人数标签重复的标签。"
         "只添加画面中直接可见的事实标签，禁止把示例词或常见性行为套用到本图。"
         "actions 每个元素必须是具体动作或体位，禁止填写“可见动作或体位”等占位词；明确性行为优先使用 penis inside vagina、anal sex、fellatio、cunnilingus、handjob、footjob、cowgirl position、missionary position、doggystyle 等具体英文标签。"
@@ -965,25 +1603,29 @@ def _image_to_prompt_vlm(image_bytes: bytes, filename: str = "image.png") -> dic
     raw = ""
     last_error = ""
     for attempt in range(2):
-        response = requests.post(
-            OLLAMA_BASE + "/api/generate",
-            json={
-                "model": model,
-                "prompt": prompt_text
-                + (
-                    f"\n上次输出未通过校验：{last_error}。本次必须补全所有字段，并确保人数、场景证据、评级和标签一致。"
-                    if attempt and last_error
-                    else ""
-                ),
-                "images": [encoded],
-                "stream": False,
-                "format": "json",
-                "options": {"num_predict": 1800, "temperature": 0.2, "num_ctx": 8192},
-            },
-            timeout=180,
+        prompt_variant = prompt_text + (
+            f"\n上次输出未通过校验：{last_error}。本次必须补全所有字段，并确保人数、场景证据、评级和标签一致。"
+            if attempt and last_error
+            else ""
         )
-        response.raise_for_status()
-        raw = (response.json().get("response") or "").strip()
+        if llm.CLOUD_ENABLED and llm.cloud_ready():
+            # 云端视觉（deepseek-flash）读图更快，发色与服装细节也比本地 7b 稳。
+            raw = llm.cloud_vision_chat(image_bytes, prompt_variant)
+        else:
+            response = requests.post(
+                OLLAMA_BASE + "/api/generate",
+                json={
+                    "model": model,
+                    "prompt": prompt_variant,
+                    "images": [encoded],
+                    "stream": False,
+                    "format": "json",
+                    "options": {"num_predict": 3200, "temperature": 0.2, "num_ctx": 8192},
+                },
+                timeout=180,
+            )
+            response.raise_for_status()
+            raw = (response.json().get("response") or "").strip()
         if _looks_like_refusal(raw):
             continue
         try:
@@ -1005,7 +1647,17 @@ def _image_to_prompt_vlm(image_bytes: bytes, filename: str = "image.png") -> dic
     verified_actions = _direct_action_tags(data)
     if _has_explicit_action(data, data["tags"]):
         # 主事实模型可能把常见体位套到相似构图上；明确性行为一律以独立动作复核结果为准。
-        verified_actions = _audit_explicit_actions(encoded, model)
+        try:
+            verified_actions = _audit_explicit_actions(encoded, model)
+        except ValueError:
+            # 复核失败不等于画面里真有性行为：丢掉动作类标签、把评级降一档后继续生成，
+            # 既不编造动作，也不让一张只有裸露的图整条被拒绝。
+            verified_actions = []
+            data["tags"] = [
+                tag for tag in data["tags"] if tag.lower() not in _CANONICAL_ACTION_TAGS
+            ]
+            if data["rating"] == "r18":
+                data["rating"] = "suggestive"
     tags = _build_prompt_tags(data, data["tags"], verified_actions)
     if tags:
         prompt = ", ".join(tags)
@@ -1017,6 +1669,7 @@ def _image_to_prompt_vlm(image_bytes: bytes, filename: str = "image.png") -> dic
         "description": description,
         "prompt": prompt,
         "filename": filename,
+        "details": data["details"],
         "analysis": {
             "counts": data["counts"],
             "scene": data["scene"],
@@ -1042,7 +1695,7 @@ def text_to_prompt(description: str) -> str:
     for _ in range(2):
         try:
             result = llm.chat(messages, temperature=0.7, max_tokens=800, timeout=120, think=False, model=model)
-            if result.strip():
+            if result and result.strip():
                 break
         except Exception:
             result = ""
@@ -1185,12 +1838,22 @@ def pose_people_metadata(
         raise ValueError(f"双人体位必须有 2 个角色槽位，当前为 {len(slots)} 个")
     if people == "多人" and len(slots) < 3:
         raise ValueError(f"多人体位必须有至少 3 个角色槽位，当前为 {len(slots)} 个")
-    number = _PEOPLE_NUMBER_WORDS[count]
+    # 2026-11-19 实测：exactly N people / N separate bodies 会诱发多余人物（2 人变 4 人
+    # 分身），人头数这类精确计数还会把画面画成无头人台；人数改由 Danbooru 标准计数标签
+    # （1girl / 2girls / 1girl, 1boy）表达。
+    roles = [str(item) for item in slots]
+    girls = sum(1 for role in roles if "女" in role)
+    boys = sum(1 for role in roles if "男" in role)
     if count == 1:
-        people_prompt = "exactly 1 person"
-    else:
-        people_prompt = f"exactly {number} people, {number} separate bodies"
-    return count, people_prompt
+        return count, "solo"
+    if girls + boys == 0:
+        return count, ""
+    parts = []
+    if girls:
+        parts.append(f"{girls}girls" if girls > 1 else "1girl")
+    if boys:
+        parts.append(f"{boys}boys" if boys > 1 else "1boy")
+    return count, ", ".join(parts)
 
 
 def _solo_r18_pose(
@@ -1215,11 +1878,9 @@ def _solo_r18_pose(
         "仰视": "low-angle",
     }.get(camera, "full-body")
     draw_prompt = (
-        f"exactly 1 anime woman in one {camera_en} shot, {', '.join(tags)}, "
-        "one complete body, exactly one head, two arms and two legs, "
-        "clear hands and feet, coherent stylized anatomy, uncensored anatomy, "
-        "no second person, no extra limbs, no missing limbs, no merged body, "
-        "no cropped body"
+        f"1girl in one {camera_en} shot, {', '.join(tags)}, "
+        "one complete body, two arms and two legs, "
+        "clear hands and feet, coherent stylized anatomy, uncensored anatomy"
     )
     return _pose_preset(
         preset_id,
@@ -1258,15 +1919,14 @@ def _duo_r18_pose(
     compatibility: list[str] | None = None,
 ) -> dict:
     subject = {
-        "男女": "exactly 2 separate adult anime characters, one adult woman and one adult man",
-        "女女": "exactly 2 separate adult anime women",
-        "中性": "exactly 2 separate adult anime characters",
-    }.get(orientation, "exactly 2 separate adult anime characters")
+        "男女": "two adult anime characters, one adult woman and one adult man",
+        "女女": "two adult anime women",
+        "中性": "two adult anime characters",
+    }.get(orientation, "two adult anime characters")
     draw_prompt = (
         f"{subject} in one continuous scene; {action_prompt}; "
-        "both complete bodies visible, exactly one head, two arms and two legs per character, "
+        "both complete bodies visible, "
         "clear separate silhouettes, coherent stylized anatomy, uncensored anatomy, "
-        "no extra people, no collage"
     )
     return _pose_preset(
         preset_id,
@@ -1608,7 +2268,7 @@ POSE_PRESETS = [
         "label": "一男两女",
         "translation": "两名女性同时服务/骑乘一名男性",
         "tags": ["threesome", "2girls 1boy", "group sex"],
-        "draw_prompt": "exactly 3 separate people in one wide shot: 1 male lying on his back and 2 females; female A straddles his hips in cowgirl position facing him while he penetrates her pussy, female B kneels beside his head and kisses female A while caressing his chest; all three faces and torsos visible, clear contact mapping, no extra people, no missing people, no merged bodies",
+        "draw_prompt": "1 male lying on his back and 2 females; female A straddles his hips in cowgirl position facing him while he penetrates her pussy, female B kneels beside his head and kisses female A while caressing his chest; all three faces and torsos visible, clear contact mapping",
     },
     {
         "id": "threesome_2m1f",
@@ -1617,7 +2277,7 @@ POSE_PRESETS = [
         "label": "两男一女",
         "translation": "一名女性与两名男性进行双插/夹心",
         "tags": ["threesome", "2boys 1girl", "group sex"],
-        "draw_prompt": "exactly 3 separate people in one wide shot: 1 female on all fours and 2 males; male A kneels behind her and penetrates her pussy, male B kneels in front of her face and she performs fellatio on him; side view shows all three bodies, faces, and contact points clearly, no extra people, no missing people, no merged bodies",
+        "draw_prompt": "1 female on all fours and 2 males; male A kneels behind her and penetrates her pussy, male B kneels in front of her face and she performs fellatio on him; side view shows all three bodies, faces, and contact points clearly",
     },
     {
         "id": "threesome_oral",
@@ -1626,7 +2286,7 @@ POSE_PRESETS = [
         "label": "双人口交",
         "translation": "两名女性同时为一名男性口交/手交",
         "tags": ["threesome", "2girls 1boy", "fellatio", "handjob", "group sex"],
-        "draw_prompt": "exactly 3 separate people in one wide shot: 1 male standing and 2 females kneeling; female A kneels directly in front of the male and performs fellatio on him, female B kneels beside female A and strokes the base of his penis with one hand; clear contact mapping between female A's mouth, female B's hand, and the male's penis, both women face his body, three faces and upper bodies visible, no extra people, no missing people, no merged bodies",
+        "draw_prompt": "1 male standing and 2 females kneeling; female A kneels directly in front of the male and performs fellatio on him, female B kneels beside female A and strokes the base of his penis with one hand; clear contact mapping between female A's mouth, female B's hand, and the male's penis, both women face his body, three faces and upper bodies visible",
     },
     {
         "id": "dp_doggy",
@@ -1635,7 +2295,7 @@ POSE_PRESETS = [
         "label": "双插后入",
         "translation": "女方四肢着地，两男分别进行阴道与肛交",
         "tags": ["2boys 1girl", "double penetration", "doggystyle", "group sex"],
-        "draw_prompt": "exactly 3 separate people in one wide shot: 1 female on all fours and 2 males kneeling close behind her; male A enters her pussy from below while male B enters her anus from above, both penises visibly meeting her hips in double penetration doggystyle; side rear view shows three separate heads and bodies, clear contact points, no extra people, no missing people, no merged bodies",
+        "draw_prompt": "1 female on all fours and 2 males kneeling close behind her; male A enters her pussy from below while male B enters her anus from above, both penises visibly meeting her hips in double penetration doggystyle; side rear view shows three separate heads and bodies, clear contact points",
     },
     {
         "id": "dp_missionary",
@@ -1644,7 +2304,7 @@ POSE_PRESETS = [
         "label": "双插传教士",
         "translation": "女方仰躺，两男分别进行阴道与肛交",
         "tags": ["2boys 1girl", "double penetration", "missionary position", "group sex"],
-        "draw_prompt": "exactly 3 separate people in one wide shot: 1 female lying on her back with raised hips and knees pulled back, and 2 males; male A kneels between her spread thighs and penetrates her pussy, male B kneels behind her raised hips and penetrates her anus; side angle clearly shows both insertion angles, all three faces and torsos unobstructed, double penetration missionary, no extra people, no missing people, no merged bodies",
+        "draw_prompt": "1 female lying on her back with raised hips and knees pulled back, and 2 males; male A kneels between her spread thighs and penetrates her pussy, male B kneels behind her raised hips and penetrates her anus; side angle clearly shows both insertion angles, all three faces and torsos unobstructed, double penetration missionary",
     },
     {
         "id": "spitroast_standing",
@@ -1653,7 +2313,7 @@ POSE_PRESETS = [
         "label": "站姿夹心",
         "translation": "女方位于两男之间，前后同时进入/口交",
         "tags": ["2boys 1girl", "spitroast", "standing", "group sex"],
-        "draw_prompt": "exactly 3 separate people in one wide shot: 1 female bending forward between 2 standing males; male A stands in front and she performs fellatio on him, male B stands directly behind her and penetrates her pussy while holding her hips; side view shows both contact points and all three bodies, standing spitroast, no extra people, no missing people, no merged bodies",
+        "draw_prompt": "1 female bending forward between 2 standing males; male A stands in front and she performs fellatio on him, male B stands directly behind her and penetrates her pussy while holding her hips; side view shows both contact points and all three bodies, standing spitroast",
     },
     {
         "id": "orgy_four",
@@ -1662,7 +2322,7 @@ POSE_PRESETS = [
         "label": "四人混战",
         "translation": "四名角色同床进行群交",
         "tags": ["four people", "orgy", "group sex"],
-        "draw_prompt": "exactly 4 separate people in one wide shot on a bed: 2 females and 2 males; female A rides male A in cowgirl as he penetrates her pussy, female B lies beside them and performs fellatio on male B while male B kneels over her; four distinct heads and bodies, both pairs clearly separated, no extra people, no missing people, no merged bodies",
+        "draw_prompt": "four separate people in one wide shot on a bed: 2 females and 2 males; female A rides male A in cowgirl as he penetrates her pussy, female B lies beside them and performs fellatio on male B while male B kneels over her; four distinct heads and bodies, both pairs clearly separated",
     },
     {
         "id": "train_line",
@@ -1671,7 +2331,7 @@ POSE_PRESETS = [
         "label": "火车式",
         "translation": "多名角色排队式从后连续交合",
         "tags": ["gangbang", "train", "group sex"],
-        "draw_prompt": "exactly 4 separate people in one wide shot, side view: 1 female and 3 males in a single-file gangbang queue; the female kneels on all fours, male A kneels directly behind her and penetrates her pussy, male B kneels directly behind male A and waits with both hands on male A's hips, male C stands in front of the female and she performs fellatio on him; each male occupies a different depth plane so all four full bodies, heads, and limbs remain separately visible, clear contact points at the female's mouth and hand on male C, male A's penis in her pussy, and male B's hands on male A's hips, no extra people, no missing people, no merged bodies",
+        "draw_prompt": "four separate people in one wide shot, side view: 1 female and 3 males in a single-file gangbang queue; the female kneels on all fours, male A kneels directly behind her and penetrates her pussy, male B kneels directly behind male A and waits with both hands on male A's hips, male C stands in front of the female and she performs fellatio on him; each male occupies a different depth plane so all four full bodies, heads, and limbs remain separately visible, clear contact points at the female's mouth and hand on male C, male A's penis in her pussy, and male B's hands on male A's hips",
     },
     {
         "id": "lesbian_embrace",
@@ -1968,7 +2628,7 @@ POSE_PRESETS = [
         "label": "女同群交",
         "translation": "三名以上女性互相舔阴与指交",
         "tags": ["lesbian", "orgy", "group sex"],
-        "draw_prompt": "exactly 4 separate women in one wide shot: woman A lies on her back while woman B kneels above her face and receives cunnilingus, woman C kisses woman D and fingers her thigh and pussy; clear contact mapping between woman A's mouth and woman B's vulva, and between woman C's hand, mouth, and woman D's body, two clearly paired couples on one bed, four distinct heads and bodies, no extra people, no missing people, no merged bodies",
+        "draw_prompt": "four separate women in one wide shot: woman A lies on her back while woman B kneels above her face and receives cunnilingus, woman C kisses woman D and fingers her thigh and pussy; clear contact mapping between woman A's mouth and woman B's vulva, and between woman C's hand, mouth, and woman D's body, two clearly paired couples on one bed, four distinct heads and bodies",
     },
     {
         "id": "dp_spoon",
@@ -1977,7 +2637,7 @@ POSE_PRESETS = [
         "label": "侧卧双插",
         "translation": "女方侧卧，两名男性分别进行阴道与肛交",
         "tags": ["2boys 1girl", "double penetration", "spooning", "group sex"],
-        "draw_prompt": "exactly 3 separate people in one wide shot: 1 female lying on her side and 2 males; male A kneels in front of her facing her and penetrates her pussy, male B spoons her from behind and penetrates her anus; side view clearly shows both insertions and three separate bodies, double penetration spooning, no extra people, no missing people, no merged bodies",
+        "draw_prompt": "1 female lying on her side and 2 males; male A kneels in front of her facing her and penetrates her pussy, male B spoons her from behind and penetrates her anus; side view clearly shows both insertions and three separate bodies, double penetration spooning",
     },
     {
         "id": "dp_standing",
@@ -1986,7 +2646,7 @@ POSE_PRESETS = [
         "label": "站姿双插",
         "translation": "女方站立/悬空，两名男性分别前后进入",
         "tags": ["2boys 1girl", "double penetration", "standing", "group sex"],
-        "draw_prompt": "exactly 3 separate people in one wide shot: 1 female lifted and held between 2 standing males; male A supports her thighs from the front and penetrates her pussy, male B stands behind her and penetrates her anus while holding her waist; side view shows both penetration contact points, the female suspended between them with three separate bodies, double penetration standing, no extra people, no missing people, no merged bodies",
+        "draw_prompt": "1 female lifted and held between 2 standing males; male A supports her thighs from the front and penetrates her pussy, male B stands behind her and penetrates her anus while holding her waist; side view shows both penetration contact points, the female suspended between them with three separate bodies, double penetration standing",
     },
     {
         "id": "mmf_double_vaginal",
@@ -1995,7 +2655,7 @@ POSE_PRESETS = [
         "label": "双龙入洞",
         "translation": "两名男性同时进入同一名女性的阴道",
         "tags": ["2boys 1girl", "double vaginal", "threesome", "group sex"],
-        "draw_prompt": "exactly 3 separate people in one wide shot: 1 female lying on her back at the edge of a bed with legs raised, and 2 males kneeling side by side between her thighs; both male penises enter the same vaginal opening at the same time, their hips forming a visible V shape, double vaginal, side angle shows three separate bodies and both insertions, no extra people, no missing people, no merged bodies",
+        "draw_prompt": "1 female lying on her back at the edge of a bed with legs raised, and 2 males kneeling side by side between her thighs; both male penises enter the same vaginal opening at the same time, their hips forming a visible V shape, double vaginal, side angle shows three separate bodies and both insertions",
     },
     {
         "id": "ffm_face_and_cowgirl",
@@ -2004,7 +2664,7 @@ POSE_PRESETS = [
         "label": "女上骑脸",
         "translation": "一名女性骑乘男方，另一名女性坐脸舔阴",
         "tags": ["2girls 1boy", "threesome", "cowgirl", "face sitting", "group sex"],
-        "draw_prompt": "exactly 3 separate people in one wide shot: 1 male lying on his back and 2 females; female A straddles his hips in cowgirl as he penetrates her pussy, female B kneels over his face and receives cunnilingus while leaning forward and holding his chest; clear contact mapping between the male's penis and female A's pussy, and between the male's mouth and female B's vulva, side view keeps the male face and both female bodies visible, no extra people, no missing people, no merged bodies",
+        "draw_prompt": "1 male lying on his back and 2 females; female A straddles his hips in cowgirl as he penetrates her pussy, female B kneels over his face and receives cunnilingus while leaning forward and holding his chest; clear contact mapping between the male's penis and female A's pussy, and between the male's mouth and female B's vulva, side view keeps the male face and both female bodies visible",
     },
     {
         "id": "mmf_cowgirl_anal",
@@ -2013,7 +2673,7 @@ POSE_PRESETS = [
         "label": "双人骑乘肛交",
         "translation": "女方骑乘一名男性肛交，同时为另一名男性口交",
         "tags": ["threesome", "2boys 1girl", "cowgirl", "anal sex", "fellatio"],
-        "draw_prompt": "exactly 3 separate people in one wide shot: 1 female and 2 males; male A lies on his back while the female straddles him in reverse cowgirl with his penis inside her anus, male B kneels in front of her face and she performs fellatio on him; side view shows both contact points and three separate bodies, no extra people, no missing people, no merged bodies",
+        "draw_prompt": "1 female and 2 males; male A lies on his back while the female straddles him in reverse cowgirl with his penis inside her anus, male B kneels in front of her face and she performs fellatio on him; side view shows both contact points and three separate bodies",
     },
     {
         "id": "ffm_spitroast",
@@ -2022,7 +2682,7 @@ POSE_PRESETS = [
         "label": "两女一男夹心",
         "translation": "男性位于两名女性之间，同时接受前后服务",
         "tags": ["threesome", "2girls 1boy", "spitroast", "group sex"],
-        "draw_prompt": "exactly 3 separate people in one wide shot: 1 male standing between 2 kneeling females; female A kneels directly in front of him and performs fellatio, female B kneels behind him and reaches around to stroke the base of his penis and testicles; clear contact points at female A's mouth and the tip of his penis, and at female B's hands, his penis base, and testicles, side view shows the male between two distinct women, all faces and bodies visible, no extra people, no missing people, no merged bodies",
+        "draw_prompt": "1 male standing between 2 kneeling females; female A kneels directly in front of him and performs fellatio, female B kneels behind him and reaches around to stroke the base of his penis and testicles; clear contact points at female A's mouth and the tip of his penis, and at female B's hands, his penis base, and testicles, side view shows the male between two distinct women, all faces and bodies visible",
     },
     # 单人构图（5）
     _pose_preset("solo_supported_sit", "单人构图", "支撑坐姿", "角色以单手或双手支撑身体坐在地面，重心明确", ["solo", "sitting", "hand support", "weight shift"], people="单人", orientation="单人", role_slots=["主体"], camera="全身", sequence="进行中", contact_points=["手部与支撑面", "臀部与地面"], rating="普通"),
@@ -2044,14 +2704,14 @@ POSE_PRESETS = [
     _pose_preset("duo_table_edge_seated", "双人接触", "桌边对坐", "两名角色分别在桌边对坐，手部与腿部接触清楚", ["2 people", "table edge", "sitting opposite", "knee contact"], people="双人", orientation="男女", role_slots=["角色A", "角色B"], contact_points=["桌面", "膝部", "手部"], camera="中景", sequence="进行中"),
 
     # 多人组合（8）
-    _pose_preset("group_triangle_three", "多人组合", "三人三角构图", "三名角色呈三角位置，所有身体轮廓分离且无重叠粘连", ["exactly 3 people", "triangular formation", "group pose", "separate bodies"], people="多人", orientation="多人", role_slots=["角色A", "角色B", "角色C"], body_separation=True, contact_points=["手部", "肩部"], camera="全身", sequence="进行中", intensity="强化", draw_prompt="anime group photo of exactly 3 separate anime characters in a clean triangular formation: one at back center and two at front left and front right; full body head to toe, all faces and complete bodies visible, distinct everyday outfits, clear spacing between silhouettes"),
-    _pose_preset("group_front_back_three", "多人组合", "三人前后错位", "三名角色呈前后错位队列，左右半区各至少一人且身体不重叠", ["exactly 3 people", "front and back formation", "staggered group", "separate bodies"], people="多人", orientation="多人", role_slots=["前景角色", "中景角色", "后景角色"], body_separation=True, contact_points=["手部", "腰部"], camera="全身", sequence="进行中", intensity="强化", draw_prompt="anime group photo of exactly 3 separate anime characters staggered in depth: one foreground left, one middle ground right, one background center; full body head to toe, every face and complete body visible, distinct outfits, strong depth separation"),
-    _pose_preset("group_quad_center", "多人组合", "四人中心构图", "四名角色围绕中心站位，四点分布清楚且没有身体融合", ["exactly 4 people", "central group composition", "four distinct bodies", "group pose"], people="多人", orientation="多人", role_slots=["中心角色", "左侧角色", "右侧角色", "后方角色"], body_separation=True, contact_points=["手部"], camera="俯视", sequence="进行中", intensity="极限", draw_prompt="directly overhead 90-degree top-down anime scene of exactly 4 separate anime characters standing around one round central table, two on the left and two on the right; all four complete bodies visible on the floor plane, distinct outfits and faces, clear gaps between bodies"),
-    _pose_preset("group_quad_balanced", "多人组合", "四人均衡分布", "四名角色左右各两人均衡分布，身体轮毂与肢体不交叠", ["exactly 4 people", "balanced left and right", "four separate bodies", "wide group shot"], people="多人", orientation="多人", role_slots=["左一", "左二", "右一", "右二"], body_separation=True, contact_points=["手部", "肩部"], camera="全景", sequence="进行中", intensity="极限", draw_prompt="wide anime group photo of exactly 4 separate anime characters standing two on the left and two on the right, full body head to toe, all four faces and complete bodies visible, distinct everyday outfits, generous spacing between every silhouette"),
-    _pose_preset("group_mff_side_by_side", "多人组合", "两女一男并排", "两女一男并侧展开，三人身体轮廓与角色槽位互不混淆", ["exactly 3 people", "2 girls 1 boy", "side by side", "separate bodies"], people="多人", orientation="多人", role_slots=["女A", "女B", "男A"], body_separation=True, contact_points=["手部", "肩部"], camera="全身", sequence="进行中", intensity="强化", draw_prompt="wide anime group photo of exactly 3 separate anime characters standing side by side: 2 women and 1 man, full body head to toe, three faces and complete bodies visible, distinct clothing for each person, clear spacing and no overlapping silhouettes"),
-    _pose_preset("group_mmf_side_by_side", "多人组合", "两男一女并排", "两名男性与一名女性并侧展开，三人四肢与头部数量完整", ["exactly 3 people", "2 boys 1 girl", "side by side", "separate bodies"], people="多人", orientation="多人", role_slots=["男A", "男B", "女A"], body_separation=True, contact_points=["手部", "肩部"], camera="全身", sequence="进行中", intensity="强化", draw_prompt="wide anime group photo of exactly 3 separate anime characters standing side by side: 2 men and 1 woman, full body head to toe, three faces and complete bodies visible, distinct clothing for each person, clear spacing and no overlapping silhouettes"),
-    _pose_preset("group_observer_pair", "多人组合", "主体与观察者", "一名主体角色与两名观察者分区站立，左右半区关系清楚", ["exactly 3 people", "one central figure", "two observers", "left and right zones"], people="多人", orientation="多人", role_slots=["主体", "左观察者", "右观察者"], body_separation=True, contact_points=["无直接接触"], camera="全景", sequence="前戏", intensity="强化", draw_prompt="wide anime group photo of exactly 3 separate anime characters: one central woman in the foreground and two observers positioned left and right slightly behind her; all three faces, hands and full bodies visible, distinct outfits, clear depth separation"),
-    _pose_preset("group_four_contact_chain", "多人组合", "四人接触链", "四名角色形成手部接触链，接触只发生在相邻角色之间", ["exactly 4 people", "contact chain", "four separate bodies", "group composition"], people="多人", orientation="多人", role_slots=["角色A", "角色B", "角色C", "角色D"], body_separation=True, contact_points=["手部"], camera="全景", sequence="进行中", intensity="极限", draw_prompt="wide anime group photo of exactly 4 separate anime characters standing in one straight line and holding hands with only the adjacent person, two characters on the left and two on the right; full body head to toe, all four faces and complete bodies visible, distinct outfits, clear gaps between torsos"),
+    _pose_preset("group_triangle_three", "多人组合", "三人三角构图", "三名角色呈三角位置，所有身体轮廓分离且无重叠粘连", ["triangular formation", "group pose", "separate bodies"], people="多人", orientation="多人", role_slots=["角色A", "角色B", "角色C"], body_separation=True, contact_points=["手部", "肩部"], camera="全身", sequence="进行中", intensity="强化", draw_prompt="anime group photo of three separate anime characters in a clean triangular formation: one at back center and two at front left and front right; full body head to toe, all faces and complete bodies visible, distinct everyday outfits, clear spacing between silhouettes"),
+    _pose_preset("group_front_back_three", "多人组合", "三人前后错位", "三名角色呈前后错位队列，左右半区各至少一人且身体不重叠", ["front and back formation", "staggered group", "separate bodies"], people="多人", orientation="多人", role_slots=["前景角色", "中景角色", "后景角色"], body_separation=True, contact_points=["手部", "腰部"], camera="全身", sequence="进行中", intensity="强化", draw_prompt="anime group photo of three separate anime characters staggered in depth: one foreground left, one middle ground right, one background center; full body head to toe, every face and complete body visible, distinct outfits, strong depth separation"),
+    _pose_preset("group_quad_center", "多人组合", "四人中心构图", "四名角色围绕中心站位，四点分布清楚且没有身体融合", ["central group composition", "four distinct bodies", "group pose"], people="多人", orientation="多人", role_slots=["中心角色", "左侧角色", "右侧角色", "后方角色"], body_separation=True, contact_points=["手部"], camera="俯视", sequence="进行中", intensity="极限", draw_prompt="directly overhead 90-degree top-down anime scene of four separate anime characters standing around one round central table, two on the left and two on the right; all four complete bodies visible on the floor plane, distinct outfits and faces, clear gaps between bodies"),
+    _pose_preset("group_quad_balanced", "多人组合", "四人均衡分布", "四名角色左右各两人均衡分布，身体轮毂与肢体不交叠", ["balanced left and right", "four separate bodies", "wide group shot"], people="多人", orientation="多人", role_slots=["左一", "左二", "右一", "右二"], body_separation=True, contact_points=["手部", "肩部"], camera="全景", sequence="进行中", intensity="极限", draw_prompt="wide anime group photo of four separate anime characters standing two on the left and two on the right, full body head to toe, all four faces and complete bodies visible, distinct everyday outfits, generous spacing between every silhouette"),
+    _pose_preset("group_mff_side_by_side", "多人组合", "两女一男并排", "两女一男并侧展开，三人身体轮廓与角色槽位互不混淆", ["2 girls 1 boy", "side by side", "separate bodies"], people="多人", orientation="多人", role_slots=["女A", "女B", "男A"], body_separation=True, contact_points=["手部", "肩部"], camera="全身", sequence="进行中", intensity="强化", draw_prompt="wide anime group photo of three separate anime characters standing side by side: 2 women and 1 man, full body head to toe, three faces and complete bodies visible, distinct clothing for each person, clear spacing and no overlapping silhouettes"),
+    _pose_preset("group_mmf_side_by_side", "多人组合", "两男一女并排", "两名男性与一名女性并侧展开，三人四肢与头部数量完整", ["2 boys 1 girl", "side by side", "separate bodies"], people="多人", orientation="多人", role_slots=["男A", "男B", "女A"], body_separation=True, contact_points=["手部", "肩部"], camera="全身", sequence="进行中", intensity="强化", draw_prompt="wide anime group photo of three separate anime characters standing side by side: 2 men and 1 woman, full body head to toe, three faces and complete bodies visible, distinct clothing for each person, clear spacing and no overlapping silhouettes"),
+    _pose_preset("group_observer_pair", "多人组合", "主体与观察者", "一名主体角色与两名观察者分区站立，左右半区关系清楚", ["one central figure", "two observers", "left and right zones"], people="多人", orientation="多人", role_slots=["主体", "左观察者", "右观察者"], body_separation=True, contact_points=["无直接接触"], camera="全景", sequence="前戏", intensity="强化", draw_prompt="wide anime group photo of three separate anime characters: one central woman in the foreground and two observers positioned left and right slightly behind her; all three faces, hands and full bodies visible, distinct outfits, clear depth separation"),
+    _pose_preset("group_four_contact_chain", "多人组合", "四人接触链", "四名角色形成手部接触链，接触只发生在相邻角色之间", ["contact chain", "four separate bodies", "group composition"], people="多人", orientation="多人", role_slots=["角色A", "角色B", "角色C", "角色D"], body_separation=True, contact_points=["手部"], camera="全景", sequence="进行中", intensity="极限", draw_prompt="wide anime group photo of four separate anime characters standing in one straight line and holding hands with only the adjacent person, two characters on the left and two on the right; full body head to toe, all four faces and complete bodies visible, distinct outfits, clear gaps between torsos"),
 
     # 动作阶段（4）
     _pose_preset("stage_foreplay_kneeling", "动作阶段", "前戏跪姿阶段", "两名角色保持跪姿近距离互动，动作停留在前戏阶段且身体轮廓清楚", ["2 people", "foreplay", "kneeling", "close interaction"], people="双人", orientation="男女", role_slots=["主动角色", "回应角色"], contact_points=["手部", "肩部"], camera="中景", sequence="前戏"),
@@ -2061,20 +2721,20 @@ POSE_PRESETS = [
 
     # 镜头变体（3）
     _pose_preset("camera_close_contact", "镜头变体", "接触点近景", "以近景突出双手或肩部接触点，同时不裁掉关键身份特征", ["2 people", "close-up", "contact point", "hands and shoulders"], people="双人", orientation="中性", role_slots=["角色A", "角色B"], contact_points=["手部", "肩部"], camera="近景", sequence="进行中"),
-    _pose_preset("camera_full_body_wide", "镜头变体", "双人全身远景", "以全身远景展示两名角色的完整轮廓、间距与重心", ["2 people", "full body", "wide shot", "clear spacing"], people="双人", orientation="中性", role_slots=["角色A", "角色B"], camera="全景", sequence="进行中", draw_prompt="zoomed out wide anime shot of exactly 2 separate anime characters standing one body width apart in a spacious room; full body from head to toe, feet and heads fully inside frame, both faces visible, no waist-up crop, no close-up, clear negative space around both bodies"),
-    _pose_preset("camera_topdown_pair", "镜头变体", "俯视双人构图", "从正上方拍摄两名角色，左右半区、四肢和接触点分别清楚", ["2 people", "top down", "overhead view", "left and right zones"], people="双人", orientation="中性", role_slots=["左侧角色", "右侧角色"], contact_points=["手部", "腰髋区域"], camera="俯视", sequence="进行中", draw_prompt="directly overhead 90-degree top-down anime camera looking straight down at exactly 2 separate anime characters lying side by side on a large bed, one on the left and one on the right; both complete bodies visible on the same floor plane, heads at the top and feet at the bottom, faces and hands visible, no tilted perspective"),
+    _pose_preset("camera_full_body_wide", "镜头变体", "双人全身远景", "以全身远景展示两名角色的完整轮廓、间距与重心", ["2 people", "full body", "wide shot", "clear spacing"], people="双人", orientation="中性", role_slots=["角色A", "角色B"], camera="全景", sequence="进行中", draw_prompt="zoomed out wide anime shot of two separate anime characters standing one body width apart in a spacious room; full body from head to toe, feet and heads fully inside frame, both faces visible, no waist-up crop, no close-up, clear negative space around both bodies"),
+    _pose_preset("camera_topdown_pair", "镜头变体", "俯视双人构图", "从正上方拍摄两名角色，左右半区、四肢和接触点分别清楚", ["2 people", "top down", "overhead view", "left and right zones"], people="双人", orientation="中性", role_slots=["左侧角色", "右侧角色"], contact_points=["手部", "腰髋区域"], camera="俯视", sequence="进行中", draw_prompt="directly overhead 90-degree top-down anime camera looking straight down at two separate anime characters lying side by side on a large bed, one on the left and one on the right; both complete bodies visible on the same floor plane, heads at the top and feet at the bottom, faces and hands visible, no tilted perspective"),
 
     # SM/束缚（10）
-    _pose_preset("sm_wrist_raise_restraint", "SM/束缚", "举腕约束姿态", "角色B双手腕由软质腕带固定在头顶横杆，角色A站在侧后方调整装饰扣件，两人轮廓清楚", ["2 people", "raised wrists", "soft wrist restraint pose", "decorative frame", "symbolic restraint", "clear body separation"], people="双人", orientation="中性", role_slots=["引导角色", "约束角色"], body_separation=True, contact_points=["手腕与软带", "横杆", "肩部"], camera="全身", sequence="约束", rating="R18", intensity="强化", draw_prompt="exactly 2 separate anime characters in one wide shot: character B stands upright with both wrists raised inside soft decorative cuffs attached to an overhead padded frame, character A stands beside the frame adjusting a shoulder strap; both full bodies and faces visible, natural skin, clear gaps between bodies, static fashion pose", compatibility=["scene_wall_brace", "scene_rope_workshop"]),
-    _pose_preset("sm_kneeling_collar_display", "SM/束缚", "跪姿项圈展示", "角色B端坐跪姿展示装饰性项圈，角色A在其侧方观察，项圈与软带保持静态可分离", ["2 people", "kneeling collar display", "decorative collar", "soft display strap", "static fashion pose", "separated silhouettes"], people="双人", orientation="中性", role_slots=["展示角色", "观察角色"], body_separation=True, contact_points=["项圈装饰", "手部"], camera="中景", sequence="约束", rating="R18", intensity="强化", draw_prompt="exactly 2 separate anime characters in one medium shot: character B kneels upright in a calm display pose wearing a decorative collar and a short soft display strap, character A stands beside them observing; both faces and upper bodies visible, static fashion accessories, clear silhouettes", compatibility=["scene_collar_display", "scene_gothic_leather_lounge"]),
-    _pose_preset("sm_wrist_cuffs_back", "SM/束缚", "背腕扣具站姿", "角色B站立并将双手置于背后，佩戴装饰性腕扣，角色A从侧面检查肩背线条", ["2 people", "wrist cuffs behind back", "standing display", "decorative cuffs", "symbolic restraint", "clear posture"], people="双人", orientation="中性", role_slots=["检查角色", "展示角色"], body_separation=True, contact_points=["手腕扣具", "肩部"], camera="全身", sequence="约束", rating="R18", intensity="强化", draw_prompt="exactly 2 separate anime characters in one full-body anime shot: character B stands with both hands behind their back wearing decorative wrist cuffs, character A stands to the side examining the posture; full bodies visible, arms and hands remain anatomically distinct, static fashion pose", compatibility=["scene_leather_harness_room", "scene_open_restraint_gallery"]),
-    _pose_preset("sm_side_restraint_recline", "SM/束缚", "侧卧约束依靠", "角色B侧卧在软垫上，装饰性软带沿腰部与大腿固定，角色A坐在近旁保持接触清楚", ["2 people", "side recline", "soft decorative straps", "restraint pose", "padded support", "separated bodies"], people="双人", orientation="中性", role_slots=["陪伴角色", "倚卧角色"], body_separation=True, contact_points=["腰部软带", "大腿软带", "软垫"], camera="中景", sequence="约束", rating="R18", intensity="强化", draw_prompt="exactly 2 separate anime characters in one medium side-view shot: character B reclines comfortably on a padded surface with soft decorative straps around the waist and thighs, character A sits nearby with one hand resting on the cushion; clear contact points and separate body silhouettes, static fashion pose", compatibility=["scene_rope_bed", "scene_gothic_leather_lounge"]),
-    _pose_preset("sm_wall_strap_pose", "SM/束缚", "墙面软带姿态", "角色B面对软垫墙站立，手腕放入装饰性软带，角色A从侧方调整肩部束带", ["2 people", "padded wall", "soft wrist straps", "wall restraint pose", "decorative harness", "clear spacing"], people="双人", orientation="中性", role_slots=["调整角色", "墙面角色"], body_separation=True, contact_points=["手腕软带", "肩部束带", "软垫墙"], camera="全身", sequence="约束", rating="R18", intensity="强化", draw_prompt="exactly 2 separate anime characters in one full-body side-view shot: character B stands facing a padded wall with soft decorative wrist straps, character A stands beside them adjusting a shoulder harness; both bodies and limbs separately visible, static display pose", compatibility=["scene_wall_brace", "scene_latex_showroom"]),
-    _pose_preset("sm_floor_chain_kneel", "SM/束缚", "地面链饰跪姿", "角色B跪坐在软垫上，佩戴宽松装饰链与腕扣，角色A站在侧方保持示意性主导姿态", ["2 people", "floor kneeling", "decorative chain accessory", "loose wrist cuffs", "symbolic power exchange", "separated bodies"], people="双人", orientation="中性", role_slots=["主导角色", "跪姿角色"], body_separation=True, contact_points=["腕扣", "软垫", "肩部"], camera="全身", sequence="约束", rating="R18", intensity="强化", draw_prompt="exactly 2 separate anime characters in one full-body anime shot: character B kneels upright on a padded floor with a loose decorative chain accessory and wrist cuffs, character A stands beside them in a calm dominant pose; loose accessories remain static and non-tensioned, both bodies clearly separated", compatibility=["scene_dungeon_showcase", "scene_rope_workshop"]),
-    _pose_preset("sm_suspension_harness_pose", "SM/束缚", "软吊带悬浮姿态", "角色B由宽软质吊带稳定支撑，角色A在侧方确认重心，支架与身体轮廓清楚", ["2 people", "soft suspension harness pose", "padded support straps", "floating support", "stable center of gravity", "separated silhouettes"], people="双人", orientation="中性", role_slots=["辅助角色", "悬浮角色"], body_separation=True, contact_points=["腰部软带", "腿部支撑", "支架"], camera="全身", sequence="约束", rating="R18", intensity="极限", draw_prompt="exactly 2 separate anime characters in one full-body wide shot: character B is supported by broad padded harness straps from a stable support rig with a clear center of gravity, character A stands to the side guiding the pose; both complete bodies and faces visible, soft straps remain decorative", compatibility=["scene_suspension_rig", "scene_device_display_stage"]),
-    _pose_preset("sm_dominant_respondent_standoff", "SM/束缚", "主从对峙站姿", "两名角色面对面站立形成主从构图，服装与姿态对比明确但不发生身体融合", ["2 people", "dominant and respondent standoff", "face to face", "power exchange pose", "clear posture contrast", "separated silhouettes"], people="双人", orientation="中性", role_slots=["主导角色", "回应角色"], body_separation=True, contact_points=["视线", "衣领装饰", "手部"], camera="全身", sequence="前戏", rating="R18", intensity="强化", draw_prompt="exactly 2 separate anime characters standing face to face in one full-body anime shot: fashion outfit with decorative collar and harness details creates a clear dominant-and-respondent composition; both silhouettes fully separated, expressions and posture contrast visible", compatibility=["scene_throne_command", "scene_neon_underground_hall"]),
-    _pose_preset("sm_sensory_blindfold_kneel", "SM/束缚", "眼罩跪姿引导", "角色B佩戴静态眼罩跪坐，角色A将单手轻放在其肩部进行示意性引导", ["2 people", "blindfold pose", "kneeling", "symbolic guidance", "static sensory accessory", "separated bodies"], people="双人", orientation="中性", role_slots=["引导角色", "感官角色"], body_separation=True, contact_points=["眼罩", "肩部", "手部"], camera="中景", sequence="约束", rating="R18", intensity="强化", draw_prompt="exactly 2 separate anime characters in one medium shot: character B kneels upright wearing a static decorative blindfold, character A stands beside them with one hand resting lightly on the shoulder in a calm guiding gesture; both faces and upper bodies visible", compatibility=["scene_blindfold_chamber", "scene_sensory_pod"]),
-    _pose_preset("sm_rope_frame_standing", "SM/束缚", "绳架站姿", "两名角色站在开放式绳架两侧，装饰性绳纹沿服装固定，绳线不打结且身体轮廓分离", ["2 people", "open rope frame", "decorative rope pattern", "standing pose", "loose static ropes", "separated silhouettes"], people="双人", orientation="中性", role_slots=["前方角色", "侧方角色"], body_separation=True, contact_points=["手与框架", "腰部装饰绳", "肩部"], camera="全身", sequence="约束", rating="R18", intensity="强化", draw_prompt="exactly 2 separate anime characters in one full-body wide shot inside an open decorative rope frame: both stand with clear posture, loose static rope patterns follow the clothing without tension, one character in front and one at the side; all limbs and faces visible", compatibility=["scene_rope_workshop", "scene_open_restraint_gallery"]),
+    _pose_preset("sm_wrist_raise_restraint", "SM/束缚", "举腕约束姿态", "角色B双手腕由软质腕带固定在头顶横杆，角色A站在侧后方调整装饰扣件，两人轮廓清楚", ["2 people", "raised wrists", "soft wrist restraint pose", "decorative frame", "symbolic restraint", "clear body separation"], people="双人", orientation="中性", role_slots=["引导角色", "约束角色"], body_separation=True, contact_points=["手腕与软带", "横杆", "肩部"], camera="全身", sequence="约束", rating="R18", intensity="强化", draw_prompt="two separate anime characters in one wide shot: character B stands upright with both wrists raised inside soft decorative cuffs attached to an overhead padded frame, character A stands beside the frame adjusting a shoulder strap; both full bodies and faces visible, natural skin, clear gaps between bodies, static fashion pose", compatibility=["scene_wall_brace", "scene_rope_workshop"]),
+    _pose_preset("sm_kneeling_collar_display", "SM/束缚", "跪姿项圈展示", "角色B端坐跪姿展示装饰性项圈，角色A在其侧方观察，项圈与软带保持静态可分离", ["2 people", "kneeling collar display", "decorative collar", "soft display strap", "static fashion pose", "separated silhouettes"], people="双人", orientation="中性", role_slots=["展示角色", "观察角色"], body_separation=True, contact_points=["项圈装饰", "手部"], camera="中景", sequence="约束", rating="R18", intensity="强化", draw_prompt="two separate anime characters in one medium shot: character B kneels upright in a calm display pose wearing a decorative collar and a short soft display strap, character A stands beside them observing; both faces and upper bodies visible, static fashion accessories, clear silhouettes", compatibility=["scene_collar_display", "scene_gothic_leather_lounge"]),
+    _pose_preset("sm_wrist_cuffs_back", "SM/束缚", "背腕扣具站姿", "角色B站立并将双手置于背后，佩戴装饰性腕扣，角色A从侧面检查肩背线条", ["2 people", "wrist cuffs behind back", "standing display", "decorative cuffs", "symbolic restraint", "clear posture"], people="双人", orientation="中性", role_slots=["检查角色", "展示角色"], body_separation=True, contact_points=["手腕扣具", "肩部"], camera="全身", sequence="约束", rating="R18", intensity="强化", draw_prompt="two separate anime characters in one full-body anime shot: character B stands with both hands behind their back wearing decorative wrist cuffs, character A stands to the side examining the posture; full bodies visible, arms and hands remain anatomically distinct, static fashion pose", compatibility=["scene_leather_harness_room", "scene_open_restraint_gallery"]),
+    _pose_preset("sm_side_restraint_recline", "SM/束缚", "侧卧约束依靠", "角色B侧卧在软垫上，装饰性软带沿腰部与大腿固定，角色A坐在近旁保持接触清楚", ["2 people", "side recline", "soft decorative straps", "restraint pose", "padded support", "separated bodies"], people="双人", orientation="中性", role_slots=["陪伴角色", "倚卧角色"], body_separation=True, contact_points=["腰部软带", "大腿软带", "软垫"], camera="中景", sequence="约束", rating="R18", intensity="强化", draw_prompt="two separate anime characters in one medium side-view shot: character B reclines comfortably on a padded surface with soft decorative straps around the waist and thighs, character A sits nearby with one hand resting on the cushion; clear contact points and separate body silhouettes, static fashion pose", compatibility=["scene_rope_bed", "scene_gothic_leather_lounge"]),
+    _pose_preset("sm_wall_strap_pose", "SM/束缚", "墙面软带姿态", "角色B面对软垫墙站立，手腕放入装饰性软带，角色A从侧方调整肩部束带", ["2 people", "padded wall", "soft wrist straps", "wall restraint pose", "decorative harness", "clear spacing"], people="双人", orientation="中性", role_slots=["调整角色", "墙面角色"], body_separation=True, contact_points=["手腕软带", "肩部束带", "软垫墙"], camera="全身", sequence="约束", rating="R18", intensity="强化", draw_prompt="two separate anime characters in one full-body side-view shot: character B stands facing a padded wall with soft decorative wrist straps, character A stands beside them adjusting a shoulder harness; both bodies and limbs separately visible, static display pose", compatibility=["scene_wall_brace", "scene_latex_showroom"]),
+    _pose_preset("sm_floor_chain_kneel", "SM/束缚", "地面链饰跪姿", "角色B跪坐在软垫上，佩戴宽松装饰链与腕扣，角色A站在侧方保持示意性主导姿态", ["2 people", "floor kneeling", "decorative chain accessory", "loose wrist cuffs", "symbolic power exchange", "separated bodies"], people="双人", orientation="中性", role_slots=["主导角色", "跪姿角色"], body_separation=True, contact_points=["腕扣", "软垫", "肩部"], camera="全身", sequence="约束", rating="R18", intensity="强化", draw_prompt="two separate anime characters in one full-body anime shot: character B kneels upright on a padded floor with a loose decorative chain accessory and wrist cuffs, character A stands beside them in a calm dominant pose; loose accessories remain static and non-tensioned, both bodies clearly separated", compatibility=["scene_dungeon_showcase", "scene_rope_workshop"]),
+    _pose_preset("sm_suspension_harness_pose", "SM/束缚", "软吊带悬浮姿态", "角色B由宽软质吊带稳定支撑，角色A在侧方确认重心，支架与身体轮廓清楚", ["2 people", "soft suspension harness pose", "padded support straps", "floating support", "stable center of gravity", "separated silhouettes"], people="双人", orientation="中性", role_slots=["辅助角色", "悬浮角色"], body_separation=True, contact_points=["腰部软带", "腿部支撑", "支架"], camera="全身", sequence="约束", rating="R18", intensity="极限", draw_prompt="two separate anime characters in one full-body wide shot: character B is supported by broad padded harness straps from a stable support rig with a clear center of gravity, character A stands to the side guiding the pose; both complete bodies and faces visible, soft straps remain decorative", compatibility=["scene_suspension_rig", "scene_device_display_stage"]),
+    _pose_preset("sm_dominant_respondent_standoff", "SM/束缚", "主从对峙站姿", "两名角色面对面站立形成主从构图，服装与姿态对比明确但不发生身体融合", ["2 people", "dominant and respondent standoff", "face to face", "power exchange pose", "clear posture contrast", "separated silhouettes"], people="双人", orientation="中性", role_slots=["主导角色", "回应角色"], body_separation=True, contact_points=["视线", "衣领装饰", "手部"], camera="全身", sequence="前戏", rating="R18", intensity="强化", draw_prompt="two separate anime characters standing face to face in one full-body anime shot: fashion outfit with decorative collar and harness details creates a clear dominant-and-respondent composition; both silhouettes fully separated, expressions and posture contrast visible", compatibility=["scene_throne_command", "scene_neon_underground_hall"]),
+    _pose_preset("sm_sensory_blindfold_kneel", "SM/束缚", "眼罩跪姿引导", "角色B佩戴静态眼罩跪坐，角色A将单手轻放在其肩部进行示意性引导", ["2 people", "blindfold pose", "kneeling", "symbolic guidance", "static sensory accessory", "separated bodies"], people="双人", orientation="中性", role_slots=["引导角色", "感官角色"], body_separation=True, contact_points=["眼罩", "肩部", "手部"], camera="中景", sequence="约束", rating="R18", intensity="强化", draw_prompt="two separate anime characters in one medium shot: character B kneels upright wearing a static decorative blindfold, character A stands beside them with one hand resting lightly on the shoulder in a calm guiding gesture; both faces and upper bodies visible", compatibility=["scene_blindfold_chamber", "scene_sensory_pod"]),
+    _pose_preset("sm_rope_frame_standing", "SM/束缚", "绳架站姿", "两名角色站在开放式绳架两侧，装饰性绳纹沿服装固定，绳线不打结且身体轮廓分离", ["2 people", "open rope frame", "decorative rope pattern", "standing pose", "loose static ropes", "separated silhouettes"], people="双人", orientation="中性", role_slots=["前方角色", "侧方角色"], body_separation=True, contact_points=["手与框架", "腰部装饰绳", "肩部"], camera="全身", sequence="约束", rating="R18", intensity="强化", draw_prompt="two separate anime characters in one full-body wide shot inside an open decorative rope frame: both stand with clear posture, loose static rope patterns follow the clothing without tension, one character in front and one at the side; all limbs and faces visible", compatibility=["scene_rope_workshop", "scene_open_restraint_gallery"]),
 
     # 补充单人（5）
     _pose_preset("solo_crouch_side_glance", "单人构图", "低蹲侧望", "角色低蹲并转头从侧面看向镜头，膝盖与重心位置清楚", ["solo", "low crouch", "side glance", "weight on toes"], people="单人", orientation="单人", role_slots=["主体"], contact_points=["双脚与地面"], camera="全身", sequence="进行中", rating="普通", intensity="标准"),
@@ -2102,14 +2762,14 @@ POSE_PRESETS = [
     _pose_preset("reverse_cowgirl_forward", "骑乘位", "前俯反骑", "女方背对男方骑乘并向前俯身支撑，男方托住髋部", ["reverse cowgirl", "leaning forward", "hands support", "riding"], people="双人", orientation="男女", role_slots=["女A", "男A"], contact_points=["手部与支撑面", "髋部"], camera="全身", sequence="进行中", rating="R18", intensity="标准"),
     _pose_preset("side_saddle_hug", "骑乘位", "侧骑相拥", "女方侧坐在男方腿上，双方双臂环抱并保持侧向接触", ["side saddle", "cowgirl position", "embracing", "side view"], people="双人", orientation="男女", role_slots=["女A", "男A"], contact_points=["手臂", "腿与大腿"], camera="中景", sequence="进行中", rating="R18", intensity="标准"),
     _pose_preset("reverse_squat_embrace", "骑乘位", "反向蹲骑相拥", "女方背对男方下蹲骑乘，男方从后方环抱腰部", ["reverse cowgirl", "squatting", "rear embrace", "riding"], people="双人", orientation="男女", role_slots=["女A", "男A"], contact_points=["腰部", "髋部"], camera="中景", sequence="进行中", rating="R18", intensity="强化"),
-    _pose_preset("chair_reverse_straddle", "骑乘位", "椅上反向骑坐", "男方坐在椅上，女方背对他跨坐在腿上并向后俯身", ["reverse cowgirl", "on chair", "straddling lap", "facing away"], people="双人", orientation="男女", role_slots=["女A", "男A"], contact_points=["腿与椅面", "髋部"], camera="中景", sequence="进行中", rating="R18", intensity="标准", draw_prompt="exactly 2 separate anime characters in one medium shot: the male sits upright on a sturdy chair while the female straddles his lap facing away from him, both full torsos visible and contact points at her hips and his thighs clearly defined; side view, no merged bodies, no extra limbs"),
+    _pose_preset("chair_reverse_straddle", "骑乘位", "椅上反向骑坐", "男方坐在椅上，女方背对他跨坐在腿上并向后俯身", ["reverse cowgirl", "on chair", "straddling lap", "facing away"], people="双人", orientation="男女", role_slots=["女A", "男A"], contact_points=["腿与椅面", "髋部"], camera="中景", sequence="进行中", rating="R18", intensity="标准", draw_prompt="two separate anime characters in one medium shot: the male sits upright on a sturdy chair while the female straddles his lap facing away from him, both full torsos visible and contact points at her hips and his thighs clearly defined; side view"),
 
     # 补充站坐位（5）
     _pose_preset("standing_one_leg_hold", "站姿", "单腿站立抱持", "女方单腿站立，另一腿由男方扶住，双方保持重心稳定", ["standing", "one leg lifted", "partner holding leg", "intercourse"], people="双人", orientation="男女", role_slots=["女A", "男A"], contact_points=["手与腿部", "髋部"], camera="全身", sequence="进行中", rating="R18", intensity="强化"),
-    _pose_preset("wall_rear_lift", "站姿", "贴墙后抱举", "女方面向墙面，男方从后方抱起腰部进入，墙面支撑明确", ["standing", "against wall", "rear carry", "from behind"], people="双人", orientation="男女", role_slots=["女A", "男A"], contact_points=["手与墙面", "腰部", "髋部"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="exactly 2 separate anime characters in one full-body side-view shot: the female faces a wall with both hands supporting herself while the male stands behind her and supports her raised hips; both bodies and all limbs separately visible, stable center of gravity, no merged bodies"),
+    _pose_preset("wall_rear_lift", "站姿", "贴墙后抱举", "女方面向墙面，男方从后方抱起腰部进入，墙面支撑明确", ["standing", "against wall", "rear carry", "from behind"], people="双人", orientation="男女", role_slots=["女A", "男A"], contact_points=["手与墙面", "腰部", "髋部"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="two separate anime characters in one full-body side-view shot: the female faces a wall with both hands supporting herself while the male stands behind her and supports her raised hips; both bodies and all limbs separately visible, stable center of gravity"),
     _pose_preset("seated_side_entry", "坐姿", "坐姿侧入", "女方坐在男方腿上并向侧面转身，男方从侧向进入", ["sitting", "side entry", "on lap", "side view"], people="双人", orientation="男女", role_slots=["女A", "男A"], contact_points=["腿与大腿", "髋部"], camera="中景", sequence="进行中", rating="R18", intensity="标准"),
     _pose_preset("chair_side_saddle", "坐姿", "椅上侧骑", "男方坐在椅上，女方侧坐在其腿上并保持身体平衡", ["side saddle", "on chair", "sitting on lap", "side view"], people="双人", orientation="男女", role_slots=["女A", "男A"], contact_points=["腿与椅面", "手臂"], camera="中景", sequence="进行中", rating="R18", intensity="标准"),
-    _pose_preset("standing_leg_cradle", "站姿", "站立托腿", "男方站立托住女方双腿，女方面向男方并由其承担重心", ["standing carry", "leg cradle", "face to face", "supported"], people="双人", orientation="男女", role_slots=["女A", "男A"], contact_points=["手臂与腿部", "腰部"], camera="全身", sequence="进行中", rating="R18", intensity="极限", draw_prompt="exactly 2 separate anime characters in one full-body shot: the male stands upright and supports the female by cradling both of her legs, the female faces him with her arms around his shoulders; both complete bodies and all four limbs visible, stable center of gravity, no merged silhouettes"),
+    _pose_preset("standing_leg_cradle", "站姿", "站立托腿", "男方站立托住女方双腿，女方面向男方并由其承担重心", ["standing carry", "leg cradle", "face to face", "supported"], people="双人", orientation="男女", role_slots=["女A", "男A"], contact_points=["手臂与腿部", "腰部"], camera="全身", sequence="进行中", rating="R18", intensity="极限", draw_prompt="two separate anime characters in one full-body shot: the male stands upright and supports the female by cradling both of her legs, the female faces him with her arms around his shoulders; both complete bodies and all four limbs visible, stable center of gravity"),
 
     # 补充口交手交与女同（5）
     _pose_preset("kneeling_face_to_face_oral", "口交位", "对跪口交", "两名角色相对跪坐，一方前倾为另一方口交，双方上肢清楚", ["kneeling", "face to face", "fellatio", "oral"], people="双人", orientation="男女", role_slots=["女A", "男A"], contact_points=["口部", "手部"], camera="中景", sequence="进行中", rating="R18", intensity="标准"),
@@ -2119,83 +2779,83 @@ POSE_PRESETS = [
     _pose_preset("lesbian_reverse_riding_grind", "女同", "反向骑乘磨镜", "一名女性背对另一名女性骑坐于其髋部上方，双方保持独立轮廓", ["lesbian", "reverse riding", "tribadism", "grinding"], people="双人", orientation="女女", role_slots=["女A", "女B"], contact_points=["大腿内侧", "髋部"], camera="中景", sequence="进行中", rating="R18", intensity="强化"),
 
     # 补充乳交、授乳与合意痛感玩法（7）
-    _pose_preset("breast_sex_kneeling", "乳交", "跪姿乳交", "女方跪坐在男方身前，双手托住胸部包裹阴茎，双方表情与身体轮廓清楚", ["breast sex", "titjob", "penis between breasts", "kneeling", "two adult partners", "consensual"], people="双人", orientation="男女", role_slots=["女A", "男A"], contact_points=["胸部", "双手", "阴茎"], camera="中景", sequence="进行中", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime characters in one wide side-view scene: a seated adult man and an adult woman kneel close together; the woman keeps both hands on her own breasts and leans toward his chest, with his penis visible between her breasts; both are fully visible from head to toe, one continuous scene, clear separate silhouettes, no inset portrait, no duplicate faces, no cropped limbs"),
-    _pose_preset("nursing_intimate_side", "授乳玩法", "侧卧授乳互动", "两名成年女性侧卧贴近，一名女性托住胸部向另一名角色提供哺乳互动，姿态温和", ["adult nursing", "lactation", "side lying", "breast feeding play", "gentle eye contact", "consensual adult intimacy"], people="双人", orientation="女女", role_slots=["授乳角色", "回应角色"], contact_points=["胸部", "口部", "手臂"], camera="中景", sequence="前戏", rating="R18", intensity="标准", draw_prompt="exactly 2 separate adult anime women in one continuous side-view scene on a still bed: one woman lies on her side wearing a loose nursing camisole and cradles the other woman close to her chest in a calm nursing interaction; both are full body, exactly two heads, clear separate silhouettes, no extra people, no collage"),
-    _pose_preset("consensual_spanking_over_knee", "痛感玩法", "合意膝上打屁股", "接受方成年角色俯卧在主动方腿上，主动方抬起手掌进行合意打屁股，双方表情自然", ["consensual adult spanking", "over the knee", "open hand spanking", "pain play", "adult partners", "established consent"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["手掌", "臀部", "大腿"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime characters in one continuous side-view living room scene: a seated adult partner safely supports the other adult across the lap with one open hand raised; both wear simple loungewear, both complete bodies are visible, calm consensual expressions, no impact marks, no extra people, no collage"),
-    _pose_preset("leather_paddle_short_flogger_play", "痛感玩法", "皮拍短鞭体验", "一名成年角色手持皮拍或短鞭贴近另一名接受者的背部，动作停留在合意感官体验的起势", ["consensual adult impact play", "leather paddle", "short suede flogger", "hand-held toy", "pain play", "adult partners"], people="双人", orientation="女女", role_slots=["主动角色", "接受角色"], contact_points=["皮拍或短鞭", "手部", "肩背"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime women standing side by side in a calm indoor room; one woman holds a small leather paddle by its handle near her own waist while the other faces her calmly at a short distance; simple fitted loungewear, both complete bodies visible, no contact impact, no latex, no harness, no cage, no machinery, no collage"),
-    _pose_preset("suede_flogger_sensation_play", "痛感玩法", "软鞭抚触体验", "主动方手持绒面软鞭将鞭梢轻放在接受方肩背，强调材质触感与双方合意互动", ["consensual adult sensory play", "suede flogger", "soft leather strands", "shoulder sensation play", "hand-held toy", "pain play"], people="双人", orientation="女女", role_slots=["主动角色", "接受角色"], contact_points=["软鞭", "肩背", "手部"], camera="中景", sequence="进行中", rating="R18", intensity="标准", draw_prompt="exactly 2 separate adult anime women standing in a calm indoor room; one woman holds a soft suede flogger with many flexible fringe strands by its handle and rests the fringe lightly on the other woman's shoulder; simple sleeveless loungewear, both complete bodies visible, gentle expression, no hard rod, no latex, no cage, no machinery, no collage"),
-    _pose_preset("rattan_sensation_experience", "痛感玩法", "藤条轻触体验", "主动方手持细藤条在接受方身侧保持轻触起势，接受方以稳定站姿回应，双方保持成人合意氛围", ["consensual adult sensation play", "flexible rattan rod", "hand-held toy", "light touch", "adult partners", "pain play"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["藤条", "手部", "侧腰"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime characters standing apart in a calm bright room; one adult holds a thin flexible rattan rod down at their side, the other stands relaxed facing them; simple everyday clothing, both complete bodies visible, no impact, no weapon pose, no extra people, no collage"),
-    _pose_preset("wax_play_low_temperature", "痛感玩法", "低温滴蜡体验", "主动方使用低温按摩蜡烛在对方上背部上方悬停，少量温热蜡滴落在肩背，强调合意感官体验", ["consensual adult wax play", "low temperature massage candle", "warm wax drops", "upper back", "sensory play", "adult partners"], people="双人", orientation="女女", role_slots=["主动角色", "接受角色"], contact_points=["蜡烛", "蜡滴", "肩背"], camera="中景", sequence="进行中", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime women in one continuous indoor scene; one woman reclines on a towel wearing a loose camisole while the other holds a small unlit low-temperature massage candle above her upper back; no open flame, both complete bodies visible, exactly two heads, natural neck and shoulders, no machinery, no collage"),
+    _pose_preset("breast_sex_kneeling", "乳交", "跪姿乳交", "女方跪坐在男方身前，双手托住胸部包裹阴茎，双方表情与身体轮廓清楚", ["breast sex", "titjob", "penis between breasts", "kneeling", "two adult partners", "consensual"], people="双人", orientation="男女", role_slots=["女A", "男A"], contact_points=["胸部", "双手", "阴茎"], camera="中景", sequence="进行中", rating="R18", intensity="强化", draw_prompt="two adult anime characters in one wide side-view scene: a seated adult man and an adult woman kneel close together; the woman keeps both hands on her own breasts and leans toward his chest, with his penis visible between her breasts; both are fully visible from head to toe, one continuous scene, clear separate silhouettes, no inset portrait, no duplicate faces, no cropped limbs"),
+    _pose_preset("nursing_intimate_side", "授乳玩法", "侧卧授乳互动", "两名成年女性侧卧贴近，一名女性托住胸部向另一名角色提供哺乳互动，姿态温和", ["adult nursing", "lactation", "side lying", "breast feeding play", "gentle eye contact", "consensual adult intimacy"], people="双人", orientation="女女", role_slots=["授乳角色", "回应角色"], contact_points=["胸部", "口部", "手臂"], camera="中景", sequence="前戏", rating="R18", intensity="标准", draw_prompt="two adult anime women in one continuous side-view scene on a still bed: one woman lies on her side wearing a loose nursing camisole and cradles the other woman close to her chest in a calm nursing interaction; both are full body, exactly two heads, clear separate silhouettes"),
+    _pose_preset("consensual_spanking_over_knee", "痛感玩法", "合意膝上打屁股", "接受方成年角色俯卧在主动方腿上，主动方抬起手掌进行合意打屁股，双方表情自然", ["consensual adult spanking", "over the knee", "open hand spanking", "pain play", "adult partners", "established consent"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["手掌", "臀部", "大腿"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="two adult anime characters in one continuous side-view living room scene: a seated adult partner safely supports the other adult across the lap with one open hand raised; both wear simple loungewear, both complete bodies are visible, calm consensual expressions, no impact marks"),
+    _pose_preset("leather_paddle_short_flogger_play", "痛感玩法", "皮拍短鞭体验", "一名成年角色手持皮拍或短鞭贴近另一名接受者的背部，动作停留在合意感官体验的起势", ["consensual adult impact play", "leather paddle", "short suede flogger", "hand-held toy", "pain play", "adult partners"], people="双人", orientation="女女", role_slots=["主动角色", "接受角色"], contact_points=["皮拍或短鞭", "手部", "肩背"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="two adult anime women standing side by side in a calm indoor room; one woman holds a small leather paddle by its handle near her own waist while the other faces her calmly at a short distance; simple fitted loungewear, both complete bodies visible, no contact impact, no latex, no harness, no cage, no machinery"),
+    _pose_preset("suede_flogger_sensation_play", "痛感玩法", "软鞭抚触体验", "主动方手持绒面软鞭将鞭梢轻放在接受方肩背，强调材质触感与双方合意互动", ["consensual adult sensory play", "suede flogger", "soft leather strands", "shoulder sensation play", "hand-held toy", "pain play"], people="双人", orientation="女女", role_slots=["主动角色", "接受角色"], contact_points=["软鞭", "肩背", "手部"], camera="中景", sequence="进行中", rating="R18", intensity="标准", draw_prompt="two adult anime women standing in a calm indoor room; one woman holds a soft suede flogger with many flexible fringe strands by its handle and rests the fringe lightly on the other woman's shoulder; simple sleeveless loungewear, both complete bodies visible, gentle expression, no hard rod, no latex, no cage, no machinery"),
+    _pose_preset("rattan_sensation_experience", "痛感玩法", "藤条轻触体验", "主动方手持细藤条在接受方身侧保持轻触起势，接受方以稳定站姿回应，双方保持成人合意氛围", ["consensual adult sensation play", "flexible rattan rod", "hand-held toy", "light touch", "adult partners", "pain play"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["藤条", "手部", "侧腰"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="two adult anime characters standing apart in a calm bright room; one adult holds a thin flexible rattan rod down at their side, the other stands relaxed facing them; simple everyday clothing, both complete bodies visible, no impact, no weapon pose"),
+    _pose_preset("wax_play_low_temperature", "痛感玩法", "低温滴蜡体验", "主动方使用低温按摩蜡烛在对方上背部上方悬停，少量温热蜡滴落在肩背，强调合意感官体验", ["consensual adult wax play", "low temperature massage candle", "warm wax drops", "upper back", "sensory play", "adult partners"], people="双人", orientation="女女", role_slots=["主动角色", "接受角色"], contact_points=["蜡烛", "蜡滴", "肩背"], camera="中景", sequence="进行中", rating="R18", intensity="强化", draw_prompt="two adult anime women in one continuous indoor scene; one woman reclines on a towel wearing a loose camisole while the other holds a small unlit low-temperature massage candle above her upper back; no open flame, both complete bodies visible, exactly two heads, natural neck and shoulders, no machinery"),
 
     # 新增痛感/性虐玩法（16）
-    _pose_preset("impact_spanking_over_knee_consensual", "痛感玩法", "膝上拍打", "接受方成年角色俯卧在主动方腿上，主动方抬起手掌保持合意拍打起势，双方穿着日常家居服", ["spanking", "impact play", "over knee", "adult", "consensual"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["手掌", "臀部", "大腿"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime characters in one continuous side-view living room scene; a seated adult on a low sofa supports the other adult safely across the lap with one open hand raised above the hip line; both wear simple loungewear, both complete bodies are visible, calm expressions, intact unmarked skin, no extra people, no collage"),
-    _pose_preset("impact_spanking_bent_over_consensual", "痛感玩法", "俯身拍打", "接受方成年角色俯身扶住软垫凳，主动方站在侧后方抬起手掌保持合意拍打起势", ["spanking", "bent over", "impact play", "consensual"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["手掌", "臀部", "软垫凳"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime characters in one continuous room scene; the receiving adult bends forward with both hands resting on a padded bench while the giving adult stands to the side behind them with one open hand raised; simple fitted clothing, both complete bodies visible, intact unmarked skin, no restraints, no extra people, no collage"),
-    _pose_preset("impact_paddle_pose_consensual", "痛感玩法", "拍板玩法", "接受方成年角色在软垫上跪伏，主动方在侧边持小型皮拍保持控制力度的合意起势", ["paddle", "impact play", "controlled intensity", "consensual"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["皮拍", "手部", "肩背"], camera="全身", sequence="进行中", rating="R18", intensity="极限", draw_prompt="exactly 2 separate adult anime characters in one calm indoor scene; the receiving adult kneels on a padded mat with shoulders lowered and the giving adult kneels beside them holding a small leather paddle at a controlled distance; simple loungewear, both complete bodies visible, no contact at this moment, intact skin, no cage, no machinery, no extra people, no collage"),
-    _pose_preset("impact_riding_crop_pose_consensual", "痛感玩法", "短鞭玩法", "接受方成年角色面向墙面站立，主动方在安全距离手持短鞭保持合意起势，双方轮廓完整", ["riding crop", "impact play", "consensual", "controlled intensity"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["短鞭", "手部", "肩背"], camera="全身", sequence="进行中", rating="R18", intensity="极限", draw_prompt="exactly 2 separate adult anime characters in one bright indoor room; one adult stands facing a plain wall with both palms resting on it while the other stands behind and to the side holding a riding crop down at a controlled distance; simple fitted clothing, both complete bodies visible, no contact at this moment, intact skin, no extra people, no collage"),
-    _pose_preset("impact_soft_flogger_back_consensual", "痛感玩法", "软鞭背部", "接受方成年角色向前坐稳露出上背，主动方从后方持软鞭保持合意起势，强调完整独立身体", ["soft flogger", "back", "impact play", "consensual"], people="双人", orientation="女女", role_slots=["主动角色", "接受角色"], contact_points=["软鞭", "手部", "上背"], camera="全身", sequence="进行中", rating="R18", intensity="极限", draw_prompt="exactly 2 separate adult anime women in one continuous calm indoor scene; one woman sits facing away on a floor cushion with her upper back visible while the other kneels behind and holds a soft suede flogger above at a controlled distance; loose loungewear, both complete bodies visible, intact unmarked skin, no contact at this moment, no machinery, no collage"),
-    _pose_preset("wax_drip_back_consensual", "痛感玩法", "背部滴蜡", "接受方成年角色坐姿背向镜头，主动方在其上背上方持低温蜡烛，少量蜡滴形成感官体验", ["wax play", "candle wax", "back", "temperature play"], people="双人", orientation="女女", role_slots=["主动角色", "接受角色"], contact_points=["蜡烛", "蜡滴", "上背"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime women in one continuous indoor scene; one seated woman faces away with her upper back visible while the other kneels beside her holding a small unlit low-temperature massage candle above the shoulder blades; loose camisole lowered at the back, both complete bodies visible, intact skin, only a few warm wax drops, no open flame, no machinery, no collage"),
-    _pose_preset("wax_drip_chest_consensual", "痛感玩法", "胸前滴蜡", "接受方成年角色坐姿面向侧方，主动方在肩侧持低温蜡烛，少量蜡滴落在胸前皮肤", ["wax play", "candle wax", "chest", "temperature play"], people="双人", orientation="女女", role_slots=["主动角色", "接受角色"], contact_points=["蜡烛", "蜡滴", "胸前"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime women in one continuous indoor scene; one seated woman turns slightly to the side with her upper chest and collarbone visible while the other kneels beside her holding a small unlit low-temperature massage candle above the chest; simple loose clothing, both complete bodies visible, intact skin, only a few warm wax drops, no open flame, no machinery, no collage"),
-    _pose_preset("wax_remove_aftercare_consensual", "痛感玩法", "蜡层处理与照护", "接受方成年角色裹着毛巾安静坐好，主动方用柔软布料轻柔清理冷却蜡层并检查皮肤", ["wax removal", "aftercare", "skin check", "calm"], people="双人", orientation="女女", role_slots=["照护角色", "接受角色"], contact_points=["软布", "冷却蜡层", "肩背"], camera="全身", sequence="结束", rating="R18", intensity="标准", draw_prompt="exactly 2 separate adult anime women in one calm indoor aftercare scene; one woman sits wrapped in a soft towel while the other kneels beside her and gently removes cooled wax from the shoulder with a clean soft cloth; both complete bodies visible, relaxed expressions, intact skin, no heated tools, no open flame, no medical equipment, no extra people, no collage"),
-    _pose_preset("nipple_clamp_chain_consensual", "痛感玩法", "乳夹链玩法", "两名成年女性保持坐姿，接受方佩戴装饰性乳夹并由细链连接，主动方轻扶链条保持合意感官互动", ["nipple clamps", "chain", "sensation play", "consensual"], people="双人", orientation="女女", role_slots=["主动角色", "接受角色"], contact_points=["乳夹", "细链", "手部"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime women seated side by side in one calm indoor scene; the receiving woman wears decorative nipple clamps connected by a thin loose chain while the other gently supports the center of the chain with one hand; soft loungewear around the shoulders, both complete bodies visible, intact skin, relaxed expressions, no weights, no machinery, no extra people, no collage"),
-    _pose_preset("nipple_clamp_weight_consensual", "痛感玩法", "乳夹配重", "接受方成年角色坐直并佩戴小型装饰乳夹配重，主动方站在侧边扶稳肩部观察状态", ["nipple clamps", "weights", "sensation play", "consensual"], people="双人", orientation="女女", role_slots=["主动角色", "接受角色"], contact_points=["乳夹配重", "肩部", "手部"], camera="全身", sequence="进行中", rating="R18", intensity="极限", draw_prompt="exactly 2 separate adult anime women in one calm indoor scene; one woman sits upright wearing small decorative weighted nipple clamps while the other stands beside her with one hand gently steadying her shoulder; soft open loungewear, both complete bodies visible, intact skin, controlled expression, no machinery, no suspension, no extra people, no collage"),
-    _pose_preset("clothespin_application_consensual", "痛感玩法", "衣夹排列", "接受方成年角色背向坐好，主动方将木质衣夹整齐排列在上背皮肤并保持合意感官互动", ["clothespins", "sensation play", "arranged", "consensual"], people="双人", orientation="女女", role_slots=["主动角色", "接受角色"], contact_points=["衣夹", "上背", "手指"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime women in one calm indoor scene; one woman sits facing away with her upper back visible while the other kneels behind and carefully arranges a short row of wooden clothespins on the skin; soft loungewear, both complete bodies visible, intact skin, relaxed expressions, no machinery, no restraints, no extra people, no collage"),
-    _pose_preset("hair_pull_arch_consensual", "痛感玩法", "拉发弓身", "接受方成年角色站立并轻微弓背，主动方从后方轻握一束头发控制力度，双方保持合意互动", ["hair pulling", "back arch", "controlled intensity", "consensual"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["头发", "手部", "背部"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime characters in one continuous side-view room scene; the receiving adult stands with a gentle back arch while the giving adult stands behind and lightly holds one lock of hair near the back of the head; both wear simple fitted clothing, both complete bodies visible, calm controlled expressions, no extra people, no collage"),
-    _pose_preset("nail_scratch_back_consensual", "痛感玩法", "背部抓痕", "接受方成年角色向前坐好露出上背，主动方以指尖沿背部形成浅淡表面痕迹", ["nail scratches", "back", "skin marks", "consensual"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["指尖", "上背", "浅表痕迹"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime characters in one calm indoor scene; one adult sits facing away with the upper back visible while the other stands beside and lightly draws a few shallow temporary surface lines with the fingertips; both wear simple loungewear, both complete bodies visible, skin remains intact, no wounds, no bleeding, no extra people, no collage"),
-    _pose_preset("love_bite_neck_consensual", "痛感玩法", "颈侧咬痕", "两名成年角色站立相拥，主动方轻咬接受方颈侧并形成浅淡吻痕，双方表情放松", ["biting", "neck", "love bite", "consensual"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["口部", "颈侧", "手臂"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime characters standing in one continuous indoor scene; the giving adult gently kisses and lightly bites the side of the other adult's neck while both remain in a relaxed consensual embrace; simple fitted clothing, both complete bodies visible, only a soft temporary mark, intact skin, no bleeding, no extra people, no collage"),
-    _pose_preset("impact_mark_inspection_consensual", "痛感玩法", "痕迹检查", "接受方成年角色披着浴袍坐好，主动方跪在一侧检查上背浅淡表面痕迹并确认状态", ["mark inspection", "aftercare", "skin check", "consent"], people="双人", orientation="女女", role_slots=["照护角色", "接受角色"], contact_points=["手指", "上背", "浅表痕迹"], camera="全身", sequence="结束", rating="R18", intensity="标准", draw_prompt="exactly 2 separate adult anime women in one calm aftercare scene; the receiving woman sits with a soft robe open at the back while the caring woman kneels beside her and gently inspects shallow temporary surface marks on the upper back; both complete bodies visible, intact skin, no wounds, no medical equipment, no extra people, no collage"),
-    _pose_preset("pain_aftercare_hydration_consensual", "痛感玩法", "痛感后补水照护", "接受方成年角色裹毯坐好，主动方递上清水并轻扶肩部确认状态，氛围安静温和", ["aftercare", "hydration", "blanket", "check-in"], people="双人", orientation="女女", role_slots=["照护角色", "接受角色"], contact_points=["水杯", "手部", "肩部"], camera="全身", sequence="结束", rating="R18", intensity="标准", draw_prompt="exactly 2 separate adult anime women in one calm indoor aftercare scene; one woman sits wrapped in a soft blanket while the other kneels beside her offering a glass of water and gently resting a hand near her shoulder; both complete bodies visible, relaxed check-in expressions, no medical equipment, no extra people, no collage"),
-    _pose_preset("standing_front_carry_cowgirl", "双人玩法", "站姿面对面托举骑乘", "男方站立托起女方，女方面向男方并以腿部环绕腰侧，双方保持清晰的身体接触和完整轮廓", ["standing carry", "cowgirl position", "face to face", "penis inside vagina", "two adult partners", "consensual"], people="双人", orientation="男女", role_slots=["女A", "男A"], contact_points=["手臂", "腰腿", "胯部"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime characters in one continuous indoor scene; an adult man stands and supports an adult woman facing him with her legs wrapped around his waist in a consensual cowgirl carry; both complete bodies visible, clear separate silhouettes, uncensored, no extra people, no collage"),
-    _pose_preset("standing_reverse_carry_wall", "双人玩法", "站姿反向托举贴墙", "男方从后方托举女方，女方背对男方并靠近墙面，双腿分开并由男方支撑", ["standing carry", "reverse cowgirl position", "against wall", "penis inside vagina", "two adult partners", "consensual"], people="双人", orientation="男女", role_slots=["女A", "男A"], contact_points=["背部与胸口", "手臂", "腰腿"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime characters in one continuous indoor scene; an adult man lifts an adult woman from behind while she faces a plain wall in a consensual reverse standing carry; both complete bodies visible, clear separate silhouettes, uncensored, no extra people, no collage"),
-    _pose_preset("side_scissor_rear_entry", "双人玩法", "侧卧交叉剪刀后入", "两名角色侧卧并将双腿交叉，男方从后方进入，接触点集中在髋腿区域", ["side lying", "scissors position", "from behind", "anal sex", "two adult partners", "consensual"], people="双人", orientation="男女", role_slots=["女A", "男A"], contact_points=["腰髋区域", "腿部交叉"], camera="中景", sequence="进行中", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime characters lying on their sides in one continuous indoor scene with crossed legs; the adult man enters the adult woman from behind in a consensual side scissor position; both complete bodies visible, clear separate silhouettes, uncensored, no extra people, no collage"),
-    _pose_preset("x_position_side_by_side", "双人玩法", "X 位交叉侧卧", "两名角色侧卧并相互交叉双腿，形成稳定 X 形接触，髋部与腿部保持清楚", ["x position", "side lying", "crossed legs", "vaginal sex", "two adult partners", "consensual"], people="双人", orientation="男女", role_slots=["女A", "男A"], contact_points=["髋部", "大腿", "膝部"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime characters lying side by side with their legs crossed in an X-shaped consensual intercourse pose; both complete bodies visible, clear separate heads and limbs, uncensored, no extra people, no collage"),
-    _pose_preset("seashell_missionary", "双人玩法", "贝壳位仰卧抱腿", "女方仰卧并将双腿向胸前收拢，男方从上方俯身进入，身体支撑点和骨盆角度清楚", ["seashell position", "lying on back", "legs pulled back", "missionary position", "penis inside vagina", "two adult partners", "consensual"], people="双人", orientation="男女", role_slots=["女A", "男A"], contact_points=["腿弯", "髋部", "肩背"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime characters in one continuous indoor scene; an adult woman lies on her back with both legs pulled back toward her chest while an adult man leans over her in a consensual seashell missionary pose; both complete bodies visible, clear separate silhouettes, uncensored, no extra people, no collage"),
-    _pose_preset("corkscrew_position", "双人玩法", "螺旋位侧卧交叠", "两名角色侧卧并形成腿部螺旋交叠，一方从侧向进入，身体接触点清楚且不重叠", ["corkscrew position", "side lying", "legs interlocked", "vaginal sex", "two adult partners", "consensual"], people="双人", orientation="男女", role_slots=["女A", "男A"], contact_points=["髋部", "大腿内侧"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime characters lying on their sides with their legs interlocked in a consensual corkscrew sex position; both complete bodies visible, clear separate heads and limbs, uncensored, no extra people, no collage"),
-    _pose_preset("rocking_chair_cowgirl", "双人玩法", "摇椅式面对面骑乘", "女方坐在男方身上并面向对方，双方共同利用坐姿节奏保持骑乘接触，身体轮廓完整", ["rocking chair", "cowgirl position", "face to face", "penis inside vagina", "two adult partners", "consensual"], people="双人", orientation="男女", role_slots=["女A", "男A"], contact_points=["胯部", "腰背", "腿部"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime characters in one continuous indoor scene; an adult woman sits facing an adult man on a wide chair in a consensual rocking cowgirl position; both complete bodies visible, clear separate silhouettes, uncensored, no extra people, no collage"),
-    _pose_preset("sex_swing_suspended", "双人玩法", "吊椅秋千位", "两名角色在软质吊椅支撑下面对面互动，支撑带保持松软，双方身体轮廓和接触点清楚", ["sex swing", "soft support sling", "face to face", "penis inside vagina", "two adult partners", "consensual"], people="双人", orientation="男女", role_slots=["女A", "男A"], contact_points=["软质吊椅", "腰背", "髋部"], camera="全身", sequence="进行中", rating="R18", intensity="极限", draw_prompt="exactly 2 separate adult anime characters in one continuous indoor scene seated closely in a soft padded support sling while facing each other in a consensual swing pose; both complete bodies visible, clear separate silhouettes, soft fabric support only, no hard machinery, no extra people, no collage"),
-    _pose_preset("standing_one_leg_lock", "双人玩法", "站姿单腿锁腰", "男方站立并抬起女方一条腿，女方以另一条腿保持稳定，双方正面接触清楚", ["standing", "one leg raised", "partner holding leg", "penis inside vagina", "two adult partners", "consensual"], people="双人", orientation="男女", role_slots=["女A", "男A"], contact_points=["手与腿", "腰髋区域", "支撑脚"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime characters standing in one continuous indoor scene; an adult man supports one raised leg of an adult woman while they remain face to face in a consensual standing intercourse pose; both complete bodies visible, clear separate silhouettes, uncensored, no extra people, no collage"),
-    _pose_preset("reverse_bridge_cowgirl", "双人玩法", "反向桥式骑乘", "男方仰卧，女方背对男方呈桥式后仰骑乘，双手支撑身体，接触点与四肢位置完整", ["reverse bridge", "arched back", "cowgirl position", "vaginal sex", "two adult partners", "consensual"], people="双人", orientation="男女", role_slots=["女A", "男A"], contact_points=["双手与支撑面", "腰髋区域"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime characters in one continuous indoor scene; an adult woman arches backward over an adult man while riding him in a consensual reverse bridge cowgirl pose; both complete bodies visible, clear separate silhouettes, uncensored, no extra people, no collage"),
-    _pose_preset("bed_edge_reverse_doggy", "双人玩法", "床边反向后入", "女方俯卧在床边并将臀部抬向床沿，男方站在地面从后方进入，双方接触点清楚", ["bed edge", "bent over", "standing partner", "anal sex", "two adult partners", "consensual"], people="双人", orientation="男女", role_slots=["女A", "男A"], contact_points=["床沿", "髋部", "手部"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime characters in one continuous indoor scene; an adult woman bends over the edge of a bed while an adult man stands behind her in a consensual reverse doggy pose; both complete bodies visible, clear separate silhouettes, uncensored, no extra people, no collage"),
-    _pose_preset("reverse_cowgirl_lying_back", "双人玩法", "女上反向后仰骑乘", "女方背对男方坐在其髋部并向后仰靠，男方托住女方腰背，双方重心稳定且接触清楚", ["reverse cowgirl position", "leaning back", "penis inside vagina", "two adult partners", "consensual"], people="双人", orientation="男女", role_slots=["女A", "男A"], contact_points=["腰背", "手部", "髋部"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime characters in one continuous indoor scene; an adult woman leans backward while sitting on an adult man in a consensual reverse cowgirl pose with his hands supporting her lower back; both complete bodies visible, clear separate silhouettes, uncensored, no extra people, no collage"),
-    _pose_preset("mouth_gag_kneeling", "痛感玩法", "口球跪姿调教", "接受方成年角色跪坐并佩戴宽松装饰口球，主动方站在侧后方轻扶肩部，姿态静态合意", ["ball gag", "kneeling", "bdsm", "sensation play", "consensual"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["口球", "肩部", "膝部"], camera="全身", sequence="约束", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime characters in one calm indoor scene; one adult kneels wearing a loose decorative ball gag while the other stands beside them gently touching one shoulder; both complete bodies visible, intact skin, static consensual pose, no machinery, no extra people, no collage"),
-    _pose_preset("sensory_deprivation_blindfold_earplugs", "痛感玩法", "眼罩耳塞感官剥夺", "接受方成年角色跪坐并佩戴柔软眼罩与耳塞，主动方在侧边以手势保持安全距离", ["blindfold", "earplugs", "sensory deprivation", "kneeling", "bdsm", "consensual"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["眼罩", "耳塞", "肩部"], camera="全身", sequence="约束", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime characters in one calm indoor scene; one adult kneels wearing a soft blindfold and earplugs while the other stands nearby without touching, both complete bodies visible, clear separate silhouettes, intact skin, no machinery, no extra people, no collage"),
-    _pose_preset("collar_leash_standing", "痛感玩法", "皮革项圈牵引站立", "接受方成年角色站立并佩戴宽松装饰项圈与短牵引带，主动方在侧前方持带保持松垂", ["collar", "leash", "standing", "bdsm", "power exchange", "consensual"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["项圈", "牵引带", "手部"], camera="全身", sequence="约束", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime characters standing in one calm indoor scene; one adult wears a loose decorative collar with a short leash while the other holds the leash end without tension; both complete bodies visible, clear separate silhouettes, intact skin, no extra people, no collage"),
-    _pose_preset("wrist_bed_restraint_supine", "痛感玩法", "手腕床柱束缚仰卧", "接受方成年角色仰卧并将手腕放在松软装饰束带中，主动方在床边检查束带位置", ["wrist restraints", "bed frame", "lying on back", "bdsm", "restraint play", "consensual"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["手腕束带", "床柱", "肩部"], camera="全身", sequence="约束", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime characters in one calm bedroom scene; one adult lies on their back with both wrists resting inside loose soft decorative restraints attached to the bed frame while the other stands beside the bed checking the straps; both complete bodies visible, clear separate silhouettes, intact skin, no machinery, no extra people, no collage"),
-    _pose_preset("ankle_cuffs_spread", "痛感玩法", "脚踝束带双腿张开", "接受方成年角色仰卧并屈膝，双脚佩戴宽松装饰脚踝束带，主动方在侧边观察姿态", ["ankle cuffs", "legs spread", "bdsm", "restraint play", "consensual"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["脚踝束带", "膝盖", "软垫"], camera="全身", sequence="约束", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime characters in one calm indoor scene; one adult lies on a padded surface with knees bent and ankles resting in loose decorative cuffs while the other sits beside them observing; both complete bodies visible, clear separate silhouettes, intact skin, no hard spreader bar, no machinery, no extra people, no collage"),
-    _pose_preset("partial_suspension_harness", "痛感玩法", "半悬空吊缚展示", "接受方成年角色由宽软吊带支撑并保持一只脚触地，主动方在侧后方调整肩带，姿态静态", ["partial suspension", "soft harness", "bondage", "bdsm", "consensual", "static pose"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["软吊带", "肩部", "支撑脚"], camera="全身", sequence="约束", rating="R18", intensity="极限", draw_prompt="exactly 2 separate adult anime characters in one calm indoor scene; one adult is partially supported by wide soft padded straps with one foot still touching the floor while the other stands behind adjusting a shoulder strap; both complete bodies visible, clear separate silhouettes, soft fabric support only, no hard machinery, no extra people, no collage"),
-    _pose_preset("ice_cube_back_sensation", "痛感玩法", "冰块低温刺激背部", "接受方成年角色坐姿背向主动方，主动方手持冰块沿上背缓慢移动，保持合意感官体验", ["ice cube", "temperature play", "back", "sensation play", "consensual", "adult partners"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["冰块", "上背", "手部"], camera="中景", sequence="进行中", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime characters in one calm indoor scene; one adult sits facing away while the other gently moves an ice cube across the upper back in a consensual temperature-play pose; both complete bodies visible, intact skin, no wounds, no medical equipment, no extra people, no collage"),
-    _pose_preset("feather_tease_sensation", "痛感玩法", "羽毛敏感点撩拨", "接受方成年角色坐姿放松，主动方用柔软羽毛沿肩颈和上背轻扫，保持合意挑逗氛围", ["feather", "sensitive skin", "teasing", "sensation play", "consensual"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["羽毛", "肩颈", "上背"], camera="中景", sequence="进行中", rating="R18", intensity="标准", draw_prompt="exactly 2 separate adult anime characters in one calm indoor scene; one adult sits relaxed while the other lightly sweeps a soft feather over their neck and upper back in a consensual teasing pose; both complete bodies visible, intact skin, no machinery, no extra people, no collage"),
-    _pose_preset("external_vibrator_control", "痛感玩法", "外部震动玩具控制", "接受方成年角色坐姿放松，主动方手持小型外部震动玩具保持在腰腹上方，双方距离清楚", ["vibrator", "external stimulation", "remote control toy", "bdsm", "consensual", "sensation play"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["震动玩具", "手部", "腰腹"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime characters in one calm indoor scene; one adult sits relaxed while the other holds a small external vibrator above the lower abdomen in a consensual controlled pose; both complete bodies visible, clear separate silhouettes, no internal insertion, no machinery, no extra people, no collage"),
-    _pose_preset("collar_chain_kneeling_display", "痛感玩法", "锁链项圈跪坐展示", "接受方成年角色跪坐并佩戴装饰项圈与松垂锁链，主动方站在侧边轻扶链条，姿态静态展示", ["collar", "chain leash", "kneeling", "display pose", "bdsm", "consensual"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["项圈", "锁链", "手部"], camera="全身", sequence="约束", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime characters in one calm indoor scene; one adult kneels wearing a decorative collar with a loose chain while the other stands beside them holding the chain gently; both complete bodies visible, clear separate silhouettes, intact skin, no hard restraints, no machinery, no extra people, no collage"),
-    _pose_preset("restraint_straps_side_lying_entry", "痛感玩法", "束缚带侧卧后入", "接受方成年角色侧卧并佩戴宽松装饰束带，主动方从后方保持进入，双方接触点与轮廓完整", ["restraint straps", "side lying", "rear entry", "intercourse", "bdsm", "consensual"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["装饰束带", "腰髋区域", "腿部"], camera="全身", sequence="进行中", rating="R18", intensity="极限", draw_prompt="exactly 2 separate adult anime characters lying on their sides in one calm indoor scene with loose decorative restraint straps around the receiving adult's thighs; the giving adult enters from behind in a consensual side-lying pose; both complete bodies visible, clear separate silhouettes, intact skin, no hard restraints, no machinery, no extra people, no collage"),
-    _pose_preset("leather_glove_pose_guidance", "痛感玩法", "皮革手套姿势引导", "主动方佩戴柔软皮革手套轻触接受方下颌与肩部，引导对方调整站姿，动作克制合意", ["leather gloves", "neck touch", "posture guidance", "bdsm", "consensual", "power exchange"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["手套", "下颌", "肩部"], camera="全身", sequence="约束", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime characters standing in one calm indoor scene; the giving adult wears soft leather gloves and lightly touches the other adult's jaw and shoulder while guiding their posture; both complete bodies visible, clear separate silhouettes, intact skin, no impact, no machinery, no extra people, no collage"),
+    _pose_preset("impact_spanking_over_knee_consensual", "痛感玩法", "膝上拍打", "接受方成年角色俯卧在主动方腿上，主动方抬起手掌保持合意拍打起势，双方穿着日常家居服", ["spanking", "impact play", "over knee", "adult", "consensual"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["手掌", "臀部", "大腿"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="two adult anime characters in one continuous side-view living room scene; a seated adult on a low sofa supports the other adult safely across the lap with one open hand raised above the hip line; both wear simple loungewear, both complete bodies are visible, calm expressions, intact unmarked skin"),
+    _pose_preset("impact_spanking_bent_over_consensual", "痛感玩法", "俯身拍打", "接受方成年角色俯身扶住软垫凳，主动方站在侧后方抬起手掌保持合意拍打起势", ["spanking", "bent over", "impact play", "consensual"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["手掌", "臀部", "软垫凳"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="two adult anime characters in one continuous room scene; the receiving adult bends forward with both hands resting on a padded bench while the giving adult stands to the side behind them with one open hand raised; simple fitted clothing, both complete bodies visible, intact unmarked skin, no restraints"),
+    _pose_preset("impact_paddle_pose_consensual", "痛感玩法", "拍板玩法", "接受方成年角色在软垫上跪伏，主动方在侧边持小型皮拍保持控制力度的合意起势", ["paddle", "impact play", "controlled intensity", "consensual"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["皮拍", "手部", "肩背"], camera="全身", sequence="进行中", rating="R18", intensity="极限", draw_prompt="two adult anime characters in one calm indoor scene; the receiving adult kneels on a padded mat with shoulders lowered and the giving adult kneels beside them holding a small leather paddle at a controlled distance; simple loungewear, both complete bodies visible, no contact at this moment, intact skin, no cage, no machinery"),
+    _pose_preset("impact_riding_crop_pose_consensual", "痛感玩法", "短鞭玩法", "接受方成年角色面向墙面站立，主动方在安全距离手持短鞭保持合意起势，双方轮廓完整", ["riding crop", "impact play", "consensual", "controlled intensity"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["短鞭", "手部", "肩背"], camera="全身", sequence="进行中", rating="R18", intensity="极限", draw_prompt="two adult anime characters in one bright indoor room; one adult stands facing a plain wall with both palms resting on it while the other stands behind and to the side holding a riding crop down at a controlled distance; simple fitted clothing, both complete bodies visible, no contact at this moment, intact skin"),
+    _pose_preset("impact_soft_flogger_back_consensual", "痛感玩法", "软鞭背部", "接受方成年角色向前坐稳露出上背，主动方从后方持软鞭保持合意起势，强调完整独立身体", ["soft flogger", "back", "impact play", "consensual"], people="双人", orientation="女女", role_slots=["主动角色", "接受角色"], contact_points=["软鞭", "手部", "上背"], camera="全身", sequence="进行中", rating="R18", intensity="极限", draw_prompt="two adult anime women in one continuous calm indoor scene; one woman sits facing away on a floor cushion with her upper back visible while the other kneels behind and holds a soft suede flogger above at a controlled distance; loose loungewear, both complete bodies visible, intact unmarked skin, no contact at this moment, no machinery"),
+    _pose_preset("wax_drip_back_consensual", "痛感玩法", "背部滴蜡", "接受方成年角色坐姿背向镜头，主动方在其上背上方持低温蜡烛，少量蜡滴形成感官体验", ["wax play", "candle wax", "back", "temperature play"], people="双人", orientation="女女", role_slots=["主动角色", "接受角色"], contact_points=["蜡烛", "蜡滴", "上背"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="two adult anime women in one continuous indoor scene; one seated woman faces away with her upper back visible while the other kneels beside her holding a small unlit low-temperature massage candle above the shoulder blades; loose camisole lowered at the back, both complete bodies visible, intact skin, only a few warm wax drops, no open flame, no machinery"),
+    _pose_preset("wax_drip_chest_consensual", "痛感玩法", "胸前滴蜡", "接受方成年角色坐姿面向侧方，主动方在肩侧持低温蜡烛，少量蜡滴落在胸前皮肤", ["wax play", "candle wax", "chest", "temperature play"], people="双人", orientation="女女", role_slots=["主动角色", "接受角色"], contact_points=["蜡烛", "蜡滴", "胸前"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="two adult anime women in one continuous indoor scene; one seated woman turns slightly to the side with her upper chest and collarbone visible while the other kneels beside her holding a small unlit low-temperature massage candle above the chest; simple loose clothing, both complete bodies visible, intact skin, only a few warm wax drops, no open flame, no machinery"),
+    _pose_preset("wax_remove_aftercare_consensual", "痛感玩法", "蜡层处理与照护", "接受方成年角色裹着毛巾安静坐好，主动方用柔软布料轻柔清理冷却蜡层并检查皮肤", ["wax removal", "aftercare", "skin check", "calm"], people="双人", orientation="女女", role_slots=["照护角色", "接受角色"], contact_points=["软布", "冷却蜡层", "肩背"], camera="全身", sequence="结束", rating="R18", intensity="标准", draw_prompt="two adult anime women in one calm indoor aftercare scene; one woman sits wrapped in a soft towel while the other kneels beside her and gently removes cooled wax from the shoulder with a clean soft cloth; both complete bodies visible, relaxed expressions, intact skin, no heated tools, no open flame, no medical equipment"),
+    _pose_preset("nipple_clamp_chain_consensual", "痛感玩法", "乳夹链玩法", "两名成年女性保持坐姿，接受方佩戴装饰性乳夹并由细链连接，主动方轻扶链条保持合意感官互动", ["nipple clamps", "chain", "sensation play", "consensual"], people="双人", orientation="女女", role_slots=["主动角色", "接受角色"], contact_points=["乳夹", "细链", "手部"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="two adult anime women seated side by side in one calm indoor scene; the receiving woman wears decorative nipple clamps connected by a thin loose chain while the other gently supports the center of the chain with one hand; soft loungewear around the shoulders, both complete bodies visible, intact skin, relaxed expressions, no weights, no machinery"),
+    _pose_preset("nipple_clamp_weight_consensual", "痛感玩法", "乳夹配重", "接受方成年角色坐直并佩戴小型装饰乳夹配重，主动方站在侧边扶稳肩部观察状态", ["nipple clamps", "weights", "sensation play", "consensual"], people="双人", orientation="女女", role_slots=["主动角色", "接受角色"], contact_points=["乳夹配重", "肩部", "手部"], camera="全身", sequence="进行中", rating="R18", intensity="极限", draw_prompt="two adult anime women in one calm indoor scene; one woman sits upright wearing small decorative weighted nipple clamps while the other stands beside her with one hand gently steadying her shoulder; soft open loungewear, both complete bodies visible, intact skin, controlled expression, no machinery, no suspension"),
+    _pose_preset("clothespin_application_consensual", "痛感玩法", "衣夹排列", "接受方成年角色背向坐好，主动方将木质衣夹整齐排列在上背皮肤并保持合意感官互动", ["clothespins", "sensation play", "arranged", "consensual"], people="双人", orientation="女女", role_slots=["主动角色", "接受角色"], contact_points=["衣夹", "上背", "手指"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="two adult anime women in one calm indoor scene; one woman sits facing away with her upper back visible while the other kneels behind and carefully arranges a short row of wooden clothespins on the skin; soft loungewear, both complete bodies visible, intact skin, relaxed expressions, no machinery, no restraints"),
+    _pose_preset("hair_pull_arch_consensual", "痛感玩法", "拉发弓身", "接受方成年角色站立并轻微弓背，主动方从后方轻握一束头发控制力度，双方保持合意互动", ["hair pulling", "back arch", "controlled intensity", "consensual"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["头发", "手部", "背部"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="two adult anime characters in one continuous side-view room scene; the receiving adult stands with a gentle back arch while the giving adult stands behind and lightly holds one lock of hair near the back of the head; both wear simple fitted clothing, both complete bodies visible, calm controlled expressions"),
+    _pose_preset("nail_scratch_back_consensual", "痛感玩法", "背部抓痕", "接受方成年角色向前坐好露出上背，主动方以指尖沿背部形成浅淡表面痕迹", ["nail scratches", "back", "skin marks", "consensual"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["指尖", "上背", "浅表痕迹"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="two adult anime characters in one calm indoor scene; one adult sits facing away with the upper back visible while the other stands beside and lightly draws a few shallow temporary surface lines with the fingertips; both wear simple loungewear, both complete bodies visible, skin remains intact, no wounds, no bleeding"),
+    _pose_preset("love_bite_neck_consensual", "痛感玩法", "颈侧咬痕", "两名成年角色站立相拥，主动方轻咬接受方颈侧并形成浅淡吻痕，双方表情放松", ["biting", "neck", "love bite", "consensual"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["口部", "颈侧", "手臂"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="two adult anime characters standing in one continuous indoor scene; the giving adult gently kisses and lightly bites the side of the other adult's neck while both remain in a relaxed consensual embrace; simple fitted clothing, both complete bodies visible, only a soft temporary mark, intact skin, no bleeding"),
+    _pose_preset("impact_mark_inspection_consensual", "痛感玩法", "痕迹检查", "接受方成年角色披着浴袍坐好，主动方跪在一侧检查上背浅淡表面痕迹并确认状态", ["mark inspection", "aftercare", "skin check", "consent"], people="双人", orientation="女女", role_slots=["照护角色", "接受角色"], contact_points=["手指", "上背", "浅表痕迹"], camera="全身", sequence="结束", rating="R18", intensity="标准", draw_prompt="two adult anime women in one calm aftercare scene; the receiving woman sits with a soft robe open at the back while the caring woman kneels beside her and gently inspects shallow temporary surface marks on the upper back; both complete bodies visible, intact skin, no wounds, no medical equipment"),
+    _pose_preset("pain_aftercare_hydration_consensual", "痛感玩法", "痛感后补水照护", "接受方成年角色裹毯坐好，主动方递上清水并轻扶肩部确认状态，氛围安静温和", ["aftercare", "hydration", "blanket", "check-in"], people="双人", orientation="女女", role_slots=["照护角色", "接受角色"], contact_points=["水杯", "手部", "肩部"], camera="全身", sequence="结束", rating="R18", intensity="标准", draw_prompt="two adult anime women in one calm indoor aftercare scene; one woman sits wrapped in a soft blanket while the other kneels beside her offering a glass of water and gently resting a hand near her shoulder; both complete bodies visible, relaxed check-in expressions, no medical equipment"),
+    _pose_preset("standing_front_carry_cowgirl", "双人玩法", "站姿面对面托举骑乘", "男方站立托起女方，女方面向男方并以腿部环绕腰侧，双方保持清晰的身体接触和完整轮廓", ["standing carry", "cowgirl position", "face to face", "penis inside vagina", "two adult partners", "consensual"], people="双人", orientation="男女", role_slots=["女A", "男A"], contact_points=["手臂", "腰腿", "胯部"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="two adult anime characters in one continuous indoor scene; an adult man stands and supports an adult woman facing him with her legs wrapped around his waist in a consensual cowgirl carry; both complete bodies visible, clear separate silhouettes, uncensored"),
+    _pose_preset("standing_reverse_carry_wall", "双人玩法", "站姿反向托举贴墙", "男方从后方托举女方，女方背对男方并靠近墙面，双腿分开并由男方支撑", ["standing carry", "reverse cowgirl position", "against wall", "penis inside vagina", "two adult partners", "consensual"], people="双人", orientation="男女", role_slots=["女A", "男A"], contact_points=["背部与胸口", "手臂", "腰腿"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="two adult anime characters in one continuous indoor scene; an adult man lifts an adult woman from behind while she faces a plain wall in a consensual reverse standing carry; both complete bodies visible, clear separate silhouettes, uncensored"),
+    _pose_preset("side_scissor_rear_entry", "双人玩法", "侧卧交叉剪刀后入", "两名角色侧卧并将双腿交叉，男方从后方进入，接触点集中在髋腿区域", ["side lying", "scissors position", "from behind", "anal sex", "two adult partners", "consensual"], people="双人", orientation="男女", role_slots=["女A", "男A"], contact_points=["腰髋区域", "腿部交叉"], camera="中景", sequence="进行中", rating="R18", intensity="强化", draw_prompt="two adult anime characters lying on their sides in one continuous indoor scene with crossed legs; the adult man enters the adult woman from behind in a consensual side scissor position; both complete bodies visible, clear separate silhouettes, uncensored"),
+    _pose_preset("x_position_side_by_side", "双人玩法", "X 位交叉侧卧", "两名角色侧卧并相互交叉双腿，形成稳定 X 形接触，髋部与腿部保持清楚", ["x position", "side lying", "crossed legs", "vaginal sex", "two adult partners", "consensual"], people="双人", orientation="男女", role_slots=["女A", "男A"], contact_points=["髋部", "大腿", "膝部"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="two adult anime characters lying side by side with their legs crossed in an X-shaped consensual intercourse pose; both complete bodies visible, clear separate heads and limbs, uncensored"),
+    _pose_preset("seashell_missionary", "双人玩法", "贝壳位仰卧抱腿", "女方仰卧并将双腿向胸前收拢，男方从上方俯身进入，身体支撑点和骨盆角度清楚", ["seashell position", "lying on back", "legs pulled back", "missionary position", "penis inside vagina", "two adult partners", "consensual"], people="双人", orientation="男女", role_slots=["女A", "男A"], contact_points=["腿弯", "髋部", "肩背"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="two adult anime characters in one continuous indoor scene; an adult woman lies on her back with both legs pulled back toward her chest while an adult man leans over her in a consensual seashell missionary pose; both complete bodies visible, clear separate silhouettes, uncensored"),
+    _pose_preset("corkscrew_position", "双人玩法", "螺旋位侧卧交叠", "两名角色侧卧并形成腿部螺旋交叠，一方从侧向进入，身体接触点清楚且不重叠", ["corkscrew position", "side lying", "legs interlocked", "vaginal sex", "two adult partners", "consensual"], people="双人", orientation="男女", role_slots=["女A", "男A"], contact_points=["髋部", "大腿内侧"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="two adult anime characters lying on their sides with their legs interlocked in a consensual corkscrew sex position; both complete bodies visible, clear separate heads and limbs, uncensored"),
+    _pose_preset("rocking_chair_cowgirl", "双人玩法", "摇椅式面对面骑乘", "女方坐在男方身上并面向对方，双方共同利用坐姿节奏保持骑乘接触，身体轮廓完整", ["rocking chair", "cowgirl position", "face to face", "penis inside vagina", "two adult partners", "consensual"], people="双人", orientation="男女", role_slots=["女A", "男A"], contact_points=["胯部", "腰背", "腿部"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="two adult anime characters in one continuous indoor scene; an adult woman sits facing an adult man on a wide chair in a consensual rocking cowgirl position; both complete bodies visible, clear separate silhouettes, uncensored"),
+    _pose_preset("sex_swing_suspended", "双人玩法", "吊椅秋千位", "两名角色在软质吊椅支撑下面对面互动，支撑带保持松软，双方身体轮廓和接触点清楚", ["sex swing", "soft support sling", "face to face", "penis inside vagina", "two adult partners", "consensual"], people="双人", orientation="男女", role_slots=["女A", "男A"], contact_points=["软质吊椅", "腰背", "髋部"], camera="全身", sequence="进行中", rating="R18", intensity="极限", draw_prompt="two adult anime characters in one continuous indoor scene seated closely in a soft padded support sling while facing each other in a consensual swing pose; both complete bodies visible, clear separate silhouettes, soft fabric support only, no hard machinery"),
+    _pose_preset("standing_one_leg_lock", "双人玩法", "站姿单腿锁腰", "男方站立并抬起女方一条腿，女方以另一条腿保持稳定，双方正面接触清楚", ["standing", "one leg raised", "partner holding leg", "penis inside vagina", "two adult partners", "consensual"], people="双人", orientation="男女", role_slots=["女A", "男A"], contact_points=["手与腿", "腰髋区域", "支撑脚"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="two adult anime characters standing in one continuous indoor scene; an adult man supports one raised leg of an adult woman while they remain face to face in a consensual standing intercourse pose; both complete bodies visible, clear separate silhouettes, uncensored"),
+    _pose_preset("reverse_bridge_cowgirl", "双人玩法", "反向桥式骑乘", "男方仰卧，女方背对男方呈桥式后仰骑乘，双手支撑身体，接触点与四肢位置完整", ["reverse bridge", "arched back", "cowgirl position", "vaginal sex", "two adult partners", "consensual"], people="双人", orientation="男女", role_slots=["女A", "男A"], contact_points=["双手与支撑面", "腰髋区域"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="two adult anime characters in one continuous indoor scene; an adult woman arches backward over an adult man while riding him in a consensual reverse bridge cowgirl pose; both complete bodies visible, clear separate silhouettes, uncensored"),
+    _pose_preset("bed_edge_reverse_doggy", "双人玩法", "床边反向后入", "女方俯卧在床边并将臀部抬向床沿，男方站在地面从后方进入，双方接触点清楚", ["bed edge", "bent over", "standing partner", "anal sex", "two adult partners", "consensual"], people="双人", orientation="男女", role_slots=["女A", "男A"], contact_points=["床沿", "髋部", "手部"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="two adult anime characters in one continuous indoor scene; an adult woman bends over the edge of a bed while an adult man stands behind her in a consensual reverse doggy pose; both complete bodies visible, clear separate silhouettes, uncensored"),
+    _pose_preset("reverse_cowgirl_lying_back", "双人玩法", "女上反向后仰骑乘", "女方背对男方坐在其髋部并向后仰靠，男方托住女方腰背，双方重心稳定且接触清楚", ["reverse cowgirl position", "leaning back", "penis inside vagina", "two adult partners", "consensual"], people="双人", orientation="男女", role_slots=["女A", "男A"], contact_points=["腰背", "手部", "髋部"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="two adult anime characters in one continuous indoor scene; an adult woman leans backward while sitting on an adult man in a consensual reverse cowgirl pose with his hands supporting her lower back; both complete bodies visible, clear separate silhouettes, uncensored"),
+    _pose_preset("mouth_gag_kneeling", "痛感玩法", "口球跪姿调教", "接受方成年角色跪坐并佩戴宽松装饰口球，主动方站在侧后方轻扶肩部，姿态静态合意", ["ball gag", "kneeling", "bdsm", "sensation play", "consensual"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["口球", "肩部", "膝部"], camera="全身", sequence="约束", rating="R18", intensity="强化", draw_prompt="two adult anime characters in one calm indoor scene; one adult kneels wearing a loose decorative ball gag while the other stands beside them gently touching one shoulder; both complete bodies visible, intact skin, static consensual pose, no machinery"),
+    _pose_preset("sensory_deprivation_blindfold_earplugs", "痛感玩法", "眼罩耳塞感官剥夺", "接受方成年角色跪坐并佩戴柔软眼罩与耳塞，主动方在侧边以手势保持安全距离", ["blindfold", "earplugs", "sensory deprivation", "kneeling", "bdsm", "consensual"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["眼罩", "耳塞", "肩部"], camera="全身", sequence="约束", rating="R18", intensity="强化", draw_prompt="two adult anime characters in one calm indoor scene; one adult kneels wearing a soft blindfold and earplugs while the other stands nearby without touching, both complete bodies visible, clear separate silhouettes, intact skin, no machinery"),
+    _pose_preset("collar_leash_standing", "痛感玩法", "皮革项圈牵引站立", "接受方成年角色站立并佩戴宽松装饰项圈与短牵引带，主动方在侧前方持带保持松垂", ["collar", "leash", "standing", "bdsm", "power exchange", "consensual"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["项圈", "牵引带", "手部"], camera="全身", sequence="约束", rating="R18", intensity="强化", draw_prompt="two adult anime characters standing in one calm indoor scene; one adult wears a loose decorative collar with a short leash while the other holds the leash end without tension; both complete bodies visible, clear separate silhouettes, intact skin"),
+    _pose_preset("wrist_bed_restraint_supine", "痛感玩法", "手腕床柱束缚仰卧", "接受方成年角色仰卧并将手腕放在松软装饰束带中，主动方在床边检查束带位置", ["wrist restraints", "bed frame", "lying on back", "bdsm", "restraint play", "consensual"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["手腕束带", "床柱", "肩部"], camera="全身", sequence="约束", rating="R18", intensity="强化", draw_prompt="two adult anime characters in one calm bedroom scene; one adult lies on their back with both wrists resting inside loose soft decorative restraints attached to the bed frame while the other stands beside the bed checking the straps; both complete bodies visible, clear separate silhouettes, intact skin, no machinery"),
+    _pose_preset("ankle_cuffs_spread", "痛感玩法", "脚踝束带双腿张开", "接受方成年角色仰卧并屈膝，双脚佩戴宽松装饰脚踝束带，主动方在侧边观察姿态", ["ankle cuffs", "legs spread", "bdsm", "restraint play", "consensual"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["脚踝束带", "膝盖", "软垫"], camera="全身", sequence="约束", rating="R18", intensity="强化", draw_prompt="two adult anime characters in one calm indoor scene; one adult lies on a padded surface with knees bent and ankles resting in loose decorative cuffs while the other sits beside them observing; both complete bodies visible, clear separate silhouettes, intact skin, no hard spreader bar, no machinery"),
+    _pose_preset("partial_suspension_harness", "痛感玩法", "半悬空吊缚展示", "接受方成年角色由宽软吊带支撑并保持一只脚触地，主动方在侧后方调整肩带，姿态静态", ["partial suspension", "soft harness", "bondage", "bdsm", "consensual", "static pose"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["软吊带", "肩部", "支撑脚"], camera="全身", sequence="约束", rating="R18", intensity="极限", draw_prompt="two adult anime characters in one calm indoor scene; one adult is partially supported by wide soft padded straps with one foot still touching the floor while the other stands behind adjusting a shoulder strap; both complete bodies visible, clear separate silhouettes, soft fabric support only, no hard machinery"),
+    _pose_preset("ice_cube_back_sensation", "痛感玩法", "冰块低温刺激背部", "接受方成年角色坐姿背向主动方，主动方手持冰块沿上背缓慢移动，保持合意感官体验", ["ice cube", "temperature play", "back", "sensation play", "consensual", "adult partners"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["冰块", "上背", "手部"], camera="中景", sequence="进行中", rating="R18", intensity="强化", draw_prompt="two adult anime characters in one calm indoor scene; one adult sits facing away while the other gently moves an ice cube across the upper back in a consensual temperature-play pose; both complete bodies visible, intact skin, no wounds, no medical equipment"),
+    _pose_preset("feather_tease_sensation", "痛感玩法", "羽毛敏感点撩拨", "接受方成年角色坐姿放松，主动方用柔软羽毛沿肩颈和上背轻扫，保持合意挑逗氛围", ["feather", "sensitive skin", "teasing", "sensation play", "consensual"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["羽毛", "肩颈", "上背"], camera="中景", sequence="进行中", rating="R18", intensity="标准", draw_prompt="two adult anime characters in one calm indoor scene; one adult sits relaxed while the other lightly sweeps a soft feather over their neck and upper back in a consensual teasing pose; both complete bodies visible, intact skin, no machinery"),
+    _pose_preset("external_vibrator_control", "痛感玩法", "外部震动玩具控制", "接受方成年角色坐姿放松，主动方手持小型外部震动玩具保持在腰腹上方，双方距离清楚", ["vibrator", "external stimulation", "remote control toy", "bdsm", "consensual", "sensation play"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["震动玩具", "手部", "腰腹"], camera="全身", sequence="进行中", rating="R18", intensity="强化", draw_prompt="two adult anime characters in one calm indoor scene; one adult sits relaxed while the other holds a small external vibrator above the lower abdomen in a consensual controlled pose; both complete bodies visible, clear separate silhouettes, no internal insertion, no machinery"),
+    _pose_preset("collar_chain_kneeling_display", "痛感玩法", "锁链项圈跪坐展示", "接受方成年角色跪坐并佩戴装饰项圈与松垂锁链，主动方站在侧边轻扶链条，姿态静态展示", ["collar", "chain leash", "kneeling", "display pose", "bdsm", "consensual"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["项圈", "锁链", "手部"], camera="全身", sequence="约束", rating="R18", intensity="强化", draw_prompt="two adult anime characters in one calm indoor scene; one adult kneels wearing a decorative collar with a loose chain while the other stands beside them holding the chain gently; both complete bodies visible, clear separate silhouettes, intact skin, no hard restraints, no machinery"),
+    _pose_preset("restraint_straps_side_lying_entry", "痛感玩法", "束缚带侧卧后入", "接受方成年角色侧卧并佩戴宽松装饰束带，主动方从后方保持进入，双方接触点与轮廓完整", ["restraint straps", "side lying", "rear entry", "intercourse", "bdsm", "consensual"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["装饰束带", "腰髋区域", "腿部"], camera="全身", sequence="进行中", rating="R18", intensity="极限", draw_prompt="two adult anime characters lying on their sides in one calm indoor scene with loose decorative restraint straps around the receiving adult's thighs; the giving adult enters from behind in a consensual side-lying pose; both complete bodies visible, clear separate silhouettes, intact skin, no hard restraints, no machinery"),
+    _pose_preset("leather_glove_pose_guidance", "痛感玩法", "皮革手套姿势引导", "主动方佩戴柔软皮革手套轻触接受方下颌与肩部，引导对方调整站姿，动作克制合意", ["leather gloves", "neck touch", "posture guidance", "bdsm", "consensual", "power exchange"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["手套", "下颌", "肩部"], camera="全身", sequence="约束", rating="R18", intensity="强化", draw_prompt="two adult anime characters standing in one calm indoor scene; the giving adult wears soft leather gloves and lightly touches the other adult's jaw and shoulder while guiding their posture; both complete bodies visible, clear separate silhouettes, intact skin, no impact, no machinery"),
 
     # 双人亲密扩充（12）
-    _pose_preset("duo_countertop_front_lift", "双人接触", "台面正面抱举", "一名成年角色坐在厨房台面边缘，另一名角色站在其身前托住腰侧拥抱，双方面向彼此", ["two adults", "countertop", "front lift", "face to face", "intimate embrace", "consensual"], people="双人", orientation="男女", role_slots=["坐姿角色", "支撑角色"], contact_points=["双手与腰侧", "腿部与台面", "胸口靠近"], camera="全身", sequence="前戏", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime characters in one continuous modern kitchen scene; one seated adult rests on the countertop edge while the other stands close in front and supports their waist in a consensual intimate embrace; both complete bodies visible, clear faces, separate silhouettes, natural hands and legs, no sexual content, no extra people, no collage"),
-    _pose_preset("duo_shower_wall_embrace", "双人接触", "淋浴间贴墙相拥", "一名成年角色双手扶住淋浴墙，另一名角色从身后靠近并环抱腰侧，水汽与身体轮廓清楚", ["two adults", "shower", "against wall", "back embrace", "wet skin", "consensual"], people="双人", orientation="女女", role_slots=["靠墙角色", "环抱角色"], contact_points=["手掌与墙面", "手臂与腰侧", "背部靠近"], camera="中景", sequence="前戏", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime women in one continuous shower scene; one woman rests both palms on the tiled wall while the other stands close behind and embraces her waist in a consensual intimate pose; both complete bodies visible, clear separate heads and limbs, wet skin, no extra people, no merged bodies, no collage"),
-    _pose_preset("duo_bathtub_spooning", "双人接触", "浴缸前后贴卧", "两名成年角色在同一浴缸内前后贴卧，后侧角色环抱前侧角色腰腹，水面与身体轮廓完整", ["two adults", "bathtub", "spooning", "back embrace", "wet skin", "consensual"], people="双人", orientation="女女", role_slots=["前侧角色", "后侧角色"], contact_points=["手臂与腰腹", "背部靠近", "腿部与浴缸"], camera="中景", sequence="进行中", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime women in one continuous bathtub scene; one reclines in front while the other lies close behind and gently embraces her waist in a consensual spooning pose; both complete bodies visible above the waterline, distinct heads, shoulders, arms and legs, no extra people, no collage"),
-    _pose_preset("duo_bathtub_face_to_face", "双人接触", "浴缸面对面相拥", "两名成年角色在浴缸内面对面坐稳，双腿自然交错并相互扶住手臂，水面保持稳定", ["two adults", "bathtub", "face to face", "close embrace", "wet skin", "consensual"], people="双人", orientation="女女", role_slots=["角色A", "角色B"], contact_points=["手臂", "腿部交错", "浴缸边缘"], camera="中景", sequence="进行中", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime women seated face to face in one continuous bathtub scene; their knees gently overlap while each rests a hand on the other's upper arm in a consensual intimate embrace; both complete bodies and faces visible above the waterline, clear separate silhouettes, no extra people, no collage"),
-    _pose_preset("duo_mirror_front_back_embrace", "双人接触", "镜前后背环抱", "两名成年角色面对高镜站立，后侧角色从背后环抱腰侧，镜中仅重复相同的两个人", ["two adults", "mirror", "front back embrace", "standing", "waist touch", "consensual"], people="双人", orientation="女女", role_slots=["前侧角色", "后侧角色"], contact_points=["手臂与腰侧", "背部靠近", "双脚与地面"], camera="全身", sequence="前戏", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime women standing in one continuous dressing room scene; one stands in front while the other embraces her waist from behind as both face a tall mirror; the reflection repeats only the same two women, no third person, both complete bodies visible, clear heads and limbs, no extra people, no collage"),
-    _pose_preset("duo_chair_face_to_face_embrace", "双人接触", "椅上面对面相拥", "一名成年角色坐在椅子上，另一名角色面向其靠近膝上，双方额头相贴并轻扶肩背", ["two adults", "chair", "face to face", "lap embrace", "forehead touch", "consensual"], people="双人", orientation="男女", role_slots=["坐姿角色", "靠近角色"], contact_points=["腿部与椅面", "双手与肩背", "额头"], camera="全身", sequence="前戏", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime characters in one continuous indoor scene; one adult sits on a sturdy chair while the other faces them close above the lap with foreheads gently touching and hands resting on shoulders; both complete bodies visible, clear separate silhouettes, fully clothed, no extra people, no collage"),
-    _pose_preset("duo_lap_pillow_soothing", "双人接触", "膝枕安抚", "一名成年角色侧卧在另一名角色的膝上，另一名角色轻抚头发与肩部，氛围安静温和", ["two adults", "lap pillow", "soothing", "hair touch", "aftercare", "calm"], people="双人", orientation="女女", role_slots=["照护角色", "休息角色"], contact_points=["头部与大腿", "手与头发", "手与肩部"], camera="中景", sequence="结束", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime women in one continuous calm indoor aftercare scene; one reclines across the other's lap while the seated woman gently strokes her hair and shoulder; both complete bodies visible, relaxed expressions, clear separate silhouettes, comfortable loungewear, no extra people, no collage"),
-    _pose_preset("duo_sofa_reclining_mutual_touch", "双人玩法", "沙发并卧互抚", "两名成年角色在宽沙发上并侧卧，面向彼此并以手掌轻触脸颊、腰侧与大腿，动作克制", ["two adults", "sofa", "side lying", "mutual touch", "face to face", "consensual"], people="双人", orientation="男女", role_slots=["角色A", "角色B"], contact_points=["手掌与脸颊", "手掌与腰侧", "腿部靠近"], camera="中景", sequence="进行中", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime characters lying face to face together on one wide sofa in one continuous indoor scene; each gently touches the other's cheek, waist and thigh in a consensual intimate pose; both complete bodies visible, clear heads and limbs, separate silhouettes, no extra people, no collage"),
-    _pose_preset("duo_oil_massage_lying", "双人玩法", "俯卧精油按摩", "一名成年角色俯卧在毛巾上，另一名角色跪在侧边将精油涂抹于上背与肩部，动作稳定温和", ["two adults", "lying prone", "oil massage", "upper back", "shoulders", "consensual"], people="双人", orientation="女女", role_slots=["按摩角色", "接受角色"], contact_points=["手掌与上背", "精油", "膝部与软垫"], camera="中景", sequence="前戏", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime women in one continuous calm massage room scene; one lies prone on a fresh towel while the other kneels beside her and applies oil to the upper back and shoulders with both hands; both complete bodies visible, clear separate silhouettes, intact skin, no extra people, no collage"),
-    _pose_preset("duo_feather_mutual_tease", "双人玩法", "羽毛互相撩拨", "两名成年角色面对面坐在软垫上，各自用柔软羽毛轻扫对方肩颈与锁骨，表情放松", ["two adults", "feather", "mutual tease", "sitting", "shoulders", "consensual"], people="双人", orientation="女女", role_slots=["角色A", "角色B"], contact_points=["羽毛与肩颈", "手部", "膝部与软垫"], camera="中景", sequence="前戏", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime women seated face to face on soft cushions in one continuous indoor scene; each lightly sweeps a soft feather across the other's shoulder and collarbone in a consensual teasing pose; both complete bodies visible, relaxed expressions, clear hands, no extra people, no collage"),
-    _pose_preset("duo_ice_cube_body_trail", "双人玩法", "冰块身体滑触", "一名成年角色倚躺并露出肩颈与手臂，另一名角色手持冰块沿锁骨和上臂缓慢滑动", ["two adults", "ice cube", "temperature play", "collarbone", "upper arm", "consensual"], people="双人", orientation="男女", role_slots=["持冰角色", "接受角色"], contact_points=["手与冰块", "锁骨", "上臂"], camera="中景", sequence="进行中", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime characters in one continuous calm indoor scene; one reclines with shoulders and arms visible while the other gently trails a small ice cube along the collarbone and upper arm in a consensual temperature-play pose; both complete bodies visible, intact skin, no medical equipment, no extra people, no collage"),
-    _pose_preset("duo_soft_ribbon_wrist_play", "双人玩法", "软带手腕轻绕", "两名成年角色相对跪坐，一名角色用宽软缎带在另一名角色并拢的手腕外轻绕一圈，缎带保持松垂", ["two adults", "soft ribbon", "wrist play", "kneeling", "loose wrap", "consensual"], people="双人", orientation="女女", role_slots=["缠绕角色", "接受角色"], contact_points=["软缎带", "手腕", "膝部与软垫"], camera="中景", sequence="约束", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime women kneeling face to face on soft cushions in one continuous indoor scene; one carefully wraps a wide soft ribbon once around the other's gently joined wrists while the ribbon remains completely loose; both complete bodies visible, relaxed consensual expressions, clear hands, no tension, no extra people, no collage"),
+    _pose_preset("duo_countertop_front_lift", "双人接触", "台面正面抱举", "一名成年角色坐在厨房台面边缘，另一名角色站在其身前托住腰侧拥抱，双方面向彼此", ["two adults", "countertop", "front lift", "face to face", "intimate embrace", "consensual"], people="双人", orientation="男女", role_slots=["坐姿角色", "支撑角色"], contact_points=["双手与腰侧", "腿部与台面", "胸口靠近"], camera="全身", sequence="前戏", rating="R18", intensity="强化", draw_prompt="two adult anime characters in one continuous modern kitchen scene; one seated adult rests on the countertop edge while the other stands close in front and supports their waist in a consensual intimate embrace; both complete bodies visible, clear faces, separate silhouettes, natural hands and legs, no sexual content"),
+    _pose_preset("duo_shower_wall_embrace", "双人接触", "淋浴间贴墙相拥", "一名成年角色双手扶住淋浴墙，另一名角色从身后靠近并环抱腰侧，水汽与身体轮廓清楚", ["two adults", "shower", "against wall", "back embrace", "wet skin", "consensual"], people="双人", orientation="女女", role_slots=["靠墙角色", "环抱角色"], contact_points=["手掌与墙面", "手臂与腰侧", "背部靠近"], camera="中景", sequence="前戏", rating="R18", intensity="强化", draw_prompt="two adult anime women in one continuous shower scene; one woman rests both palms on the tiled wall while the other stands close behind and embraces her waist in a consensual intimate pose; both complete bodies visible, clear separate heads and limbs, wet skin"),
+    _pose_preset("duo_bathtub_spooning", "双人接触", "浴缸前后贴卧", "两名成年角色在同一浴缸内前后贴卧，后侧角色环抱前侧角色腰腹，水面与身体轮廓完整", ["two adults", "bathtub", "spooning", "back embrace", "wet skin", "consensual"], people="双人", orientation="女女", role_slots=["前侧角色", "后侧角色"], contact_points=["手臂与腰腹", "背部靠近", "腿部与浴缸"], camera="中景", sequence="进行中", rating="R18", intensity="强化", draw_prompt="two adult anime women in one continuous bathtub scene; one reclines in front while the other lies close behind and gently embraces her waist in a consensual spooning pose; both complete bodies visible above the waterline, distinct heads, shoulders, arms and legs"),
+    _pose_preset("duo_bathtub_face_to_face", "双人接触", "浴缸面对面相拥", "两名成年角色在浴缸内面对面坐稳，双腿自然交错并相互扶住手臂，水面保持稳定", ["two adults", "bathtub", "face to face", "close embrace", "wet skin", "consensual"], people="双人", orientation="女女", role_slots=["角色A", "角色B"], contact_points=["手臂", "腿部交错", "浴缸边缘"], camera="中景", sequence="进行中", rating="R18", intensity="强化", draw_prompt="two adult anime women seated face to face in one continuous bathtub scene; their knees gently overlap while each rests a hand on the other's upper arm in a consensual intimate embrace; both complete bodies and faces visible above the waterline, clear separate silhouettes"),
+    _pose_preset("duo_mirror_front_back_embrace", "双人接触", "镜前后背环抱", "两名成年角色面对高镜站立，后侧角色从背后环抱腰侧，镜中仅重复相同的两个人", ["two adults", "mirror", "front back embrace", "standing", "waist touch", "consensual"], people="双人", orientation="女女", role_slots=["前侧角色", "后侧角色"], contact_points=["手臂与腰侧", "背部靠近", "双脚与地面"], camera="全身", sequence="前戏", rating="R18", intensity="强化", draw_prompt="two adult anime women standing in one continuous dressing room scene; one stands in front while the other embraces her waist from behind as both face a tall mirror; the reflection repeats only the same two women, no third person, both complete bodies visible, clear heads and limbs"),
+    _pose_preset("duo_chair_face_to_face_embrace", "双人接触", "椅上面对面相拥", "一名成年角色坐在椅子上，另一名角色面向其靠近膝上，双方额头相贴并轻扶肩背", ["two adults", "chair", "face to face", "lap embrace", "forehead touch", "consensual"], people="双人", orientation="男女", role_slots=["坐姿角色", "靠近角色"], contact_points=["腿部与椅面", "双手与肩背", "额头"], camera="全身", sequence="前戏", rating="R18", intensity="强化", draw_prompt="two adult anime characters in one continuous indoor scene; one adult sits on a sturdy chair while the other faces them close above the lap with foreheads gently touching and hands resting on shoulders; both complete bodies visible, clear separate silhouettes, fully clothed"),
+    _pose_preset("duo_lap_pillow_soothing", "双人接触", "膝枕安抚", "一名成年角色侧卧在另一名角色的膝上，另一名角色轻抚头发与肩部，氛围安静温和", ["two adults", "lap pillow", "soothing", "hair touch", "aftercare", "calm"], people="双人", orientation="女女", role_slots=["照护角色", "休息角色"], contact_points=["头部与大腿", "手与头发", "手与肩部"], camera="中景", sequence="结束", rating="R18", intensity="强化", draw_prompt="two adult anime women in one continuous calm indoor aftercare scene; one reclines across the other's lap while the seated woman gently strokes her hair and shoulder; both complete bodies visible, relaxed expressions, clear separate silhouettes, comfortable loungewear"),
+    _pose_preset("duo_sofa_reclining_mutual_touch", "双人玩法", "沙发并卧互抚", "两名成年角色在宽沙发上并侧卧，面向彼此并以手掌轻触脸颊、腰侧与大腿，动作克制", ["two adults", "sofa", "side lying", "mutual touch", "face to face", "consensual"], people="双人", orientation="男女", role_slots=["角色A", "角色B"], contact_points=["手掌与脸颊", "手掌与腰侧", "腿部靠近"], camera="中景", sequence="进行中", rating="R18", intensity="强化", draw_prompt="two adult anime characters lying face to face together on one wide sofa in one continuous indoor scene; each gently touches the other's cheek, waist and thigh in a consensual intimate pose; both complete bodies visible, clear heads and limbs, separate silhouettes"),
+    _pose_preset("duo_oil_massage_lying", "双人玩法", "俯卧精油按摩", "一名成年角色俯卧在毛巾上，另一名角色跪在侧边将精油涂抹于上背与肩部，动作稳定温和", ["two adults", "lying prone", "oil massage", "upper back", "shoulders", "consensual"], people="双人", orientation="女女", role_slots=["按摩角色", "接受角色"], contact_points=["手掌与上背", "精油", "膝部与软垫"], camera="中景", sequence="前戏", rating="R18", intensity="强化", draw_prompt="two adult anime women in one continuous calm massage room scene; one lies prone on a fresh towel while the other kneels beside her and applies oil to the upper back and shoulders with both hands; both complete bodies visible, clear separate silhouettes, intact skin"),
+    _pose_preset("duo_feather_mutual_tease", "双人玩法", "羽毛互相撩拨", "两名成年角色面对面坐在软垫上，各自用柔软羽毛轻扫对方肩颈与锁骨，表情放松", ["two adults", "feather", "mutual tease", "sitting", "shoulders", "consensual"], people="双人", orientation="女女", role_slots=["角色A", "角色B"], contact_points=["羽毛与肩颈", "手部", "膝部与软垫"], camera="中景", sequence="前戏", rating="R18", intensity="强化", draw_prompt="two adult anime women seated face to face on soft cushions in one continuous indoor scene; each lightly sweeps a soft feather across the other's shoulder and collarbone in a consensual teasing pose; both complete bodies visible, relaxed expressions, clear hands"),
+    _pose_preset("duo_ice_cube_body_trail", "双人玩法", "冰块身体滑触", "一名成年角色倚躺并露出肩颈与手臂，另一名角色手持冰块沿锁骨和上臂缓慢滑动", ["two adults", "ice cube", "temperature play", "collarbone", "upper arm", "consensual"], people="双人", orientation="男女", role_slots=["持冰角色", "接受角色"], contact_points=["手与冰块", "锁骨", "上臂"], camera="中景", sequence="进行中", rating="R18", intensity="强化", draw_prompt="two adult anime characters in one continuous calm indoor scene; one reclines with shoulders and arms visible while the other gently trails a small ice cube along the collarbone and upper arm in a consensual temperature-play pose; both complete bodies visible, intact skin, no medical equipment"),
+    _pose_preset("duo_soft_ribbon_wrist_play", "双人玩法", "软带手腕轻绕", "两名成年角色相对跪坐，一名角色用宽软缎带在另一名角色并拢的手腕外轻绕一圈，缎带保持松垂", ["two adults", "soft ribbon", "wrist play", "kneeling", "loose wrap", "consensual"], people="双人", orientation="女女", role_slots=["缠绕角色", "接受角色"], contact_points=["软缎带", "手腕", "膝部与软垫"], camera="中景", sequence="约束", rating="R18", intensity="强化", draw_prompt="two adult anime women kneeling face to face on soft cushions in one continuous indoor scene; one carefully wraps a wide soft ribbon once around the other's gently joined wrists while the ribbon remains completely loose; both complete bodies visible, relaxed consensual expressions, clear hands, no tension"),
 
     # 合意痛感扩充（12）
-    _pose_preset("impact_spanking_standing_wall_consensual", "痛感玩法", "墙前站立重拍", "接受方成年角色双手扶墙并主动绷紧臀部，主动方以空手完成有力拍击，掌面刚离开皮肤，接受方因痛感咬唇皱眉", ["spanking", "standing wall", "hard open-hand spanking", "impact play", "red hand marks", "consensual"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["手掌", "臀部外侧", "墙面与手掌"], camera="全身", sequence="进行中", rating="R18", intensity="极限", draw_prompt="exactly 2 separate adult anime characters in one continuous room scene; the receiving adult braces both hands against a plain wall with hips slightly extended while the giving adult follows through with a firm open-hand spanking strike across the outer buttock; visible skin compression and fresh red hand marks, the receiver's jaw tightens in a consensual pain reaction; both complete bodies visible, no restraints, no extra people, no collage"),
-    _pose_preset("impact_paddle_padded_bench_consensual", "痛感玩法", "软凳皮拍重击", "接受方成年角色俯身扶凳，主动方以硬质皮拍完成有力击打，臀部受压并出现短时红肿与红痕", ["hard leather paddle", "padded bench", "heavy impact play", "visible red welt", "consensual"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["硬质皮拍", "臀部外侧", "手掌与软凳"], camera="全身", sequence="进行中", rating="R18", intensity="极限", draw_prompt="exactly 2 separate adult anime characters in one continuous indoor scene; the receiving adult bends forward with both hands gripping a padded bench while the giving adult drives a hard leather paddle into the outer buttock with clear follow-through; the skin compresses under the paddle and shows a fresh raised red welt, the receiver lurches forward with a sharp consensual pain reaction; both complete bodies visible, no machinery, no extra people, no collage"),
-    _pose_preset("impact_flogger_outer_thigh_consensual", "痛感玩法", "多尾硬鞭大腿外侧", "接受方成年角色侧身站稳并绷紧腿部，主动方挥动多尾硬鞭让鞭梢集中落在大腿外侧，皮肤出现短时红肿条痕", ["heavy suede flogger", "outer thigh", "hard impact play", "raised red welts", "consensual"], people="双人", orientation="女女", role_slots=["主动角色", "接受角色"], contact_points=["多尾硬鞭", "大腿外侧", "手部"], camera="中景", sequence="进行中", rating="R18", intensity="极限", draw_prompt="exactly 2 separate adult anime women in one continuous indoor scene; one braces with her trouser leg raised and thigh muscles taut while the other swings a heavy multi-tail suede flogger so several strands land together across the outer thigh; the leg jerks from the impact and fresh red welt lines appear on the skin, the receiver shows a strained consensual pain reaction; both complete bodies visible, no machinery, no extra people, no collage"),
-    _pose_preset("impact_crop_inner_thigh_consensual", "痛感玩法", "短鞭内侧实击", "接受方成年角色坐在高凳上并绷紧大腿，主动方用短鞭鞭梢完成一记锐利击打，大腿弹动并留下清晰红痕", ["riding crop", "inner thigh", "sharp impact play", "raised red line", "consensual"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["短鞭鞭梢", "大腿内侧", "手部"], camera="中景", sequence="进行中", rating="R18", intensity="极限", draw_prompt="exactly 2 separate adult anime characters in one continuous indoor scene; the receiving adult sits on a high stool with knees held apart and inner thigh muscles tensed while the giving adult lands a sharp riding-crop strike with the tip against the inner thigh; the leg flinches from the hard impact and a narrow raised red line forms immediately, the receiver's face shows a controlled consensual pain response; both complete bodies visible, no restraints, no extra people, no collage"),
-    _pose_preset("wax_drip_thigh_consensual", "痛感玩法", "大腿叠层滴蜡", "接受方成年角色侧坐并绷紧大腿，主动方让低温热蜡连续落在同一区域，皮肤泛红并形成叠层蜡滴，接受方因灼热感吸气", ["wax play", "low temperature massage candle", "outer thigh", "layered hot wax", "sharp heat sensation", "consensual"], people="双人", orientation="女女", role_slots=["主动角色", "接受角色"], contact_points=["蜡烛", "叠层蜡滴", "大腿外侧"], camera="中景", sequence="进行中", rating="R18", intensity="极限", draw_prompt="exactly 2 separate adult anime women in one continuous indoor scene; one sits sideways with the outer thigh held taut while the other tilts an unlit low-temperature massage candle and lets several streams of warm wax fall close together onto the same patch of skin, building a layered wax trail; the skin flushes red from the heat and the receiver gasps with a sharp consensual pain reaction; both complete bodies visible, no open flame, no extra people, no collage"),
-    _pose_preset("wax_drip_abdomen_consensual", "痛感玩法", "腹部叠层滴蜡", "接受方成年角色仰卧并绷紧腹肌，主动方将低温热蜡连续滴在同一片腹部区域，皮肤泛红且蜡层逐渐叠加", ["wax play", "low temperature massage candle", "abdomen", "layered hot wax", "sharp heat sensation", "consensual"], people="双人", orientation="女女", role_slots=["主动角色", "接受角色"], contact_points=["蜡烛", "叠层蜡滴", "腹部"], camera="中景", sequence="进行中", rating="R18", intensity="极限", draw_prompt="exactly 2 separate adult anime women in one continuous indoor scene; one lies on her back with abdominal muscles contracted while the other tilts an unlit low-temperature massage candle and releases a close sequence of warm wax drops onto the same area of the abdomen; the skin reddens from the heat and a layered wax patch forms, the receiver arches slightly with a sharp consensual pain reaction; both complete bodies visible, no open flame, no restraints, no extra people, no collage"),
-    _pose_preset("nipple_clamp_light_pull_consensual", "痛感玩法", "乳夹重拉", "接受方成年角色跪坐并挺直上身，主动方握住细链向后上方持续施力，乳夹受力明显并使胸腹绷紧，接受方因刺痛弓背", ["weighted nipple clamps", "hard chain pull", "sensation pain", "visible tension", "consensual"], people="双人", orientation="女女", role_slots=["主动角色", "接受角色"], contact_points=["乳夹", "绷紧细链", "手指"], camera="中景", sequence="进行中", rating="R18", intensity="极限", draw_prompt="exactly 2 separate adult anime women in one continuous indoor scene; the receiving woman kneels with her torso lifted while firmly attached decorative nipple clamps are connected by a taut chain that the other woman pulls firmly backward and upward; the chain is visibly under tension, the clamps lift the skin and the receiver arches with a sharp consensual pain reaction; both complete bodies visible, no machinery, no extra people, no collage"),
-    _pose_preset("clothespin_removal_aftercare_consensual", "痛感玩法", "衣夹取下余痛", "接受方成年角色披着软毯坐好，大腿上排列多个木质衣夹并留下深压痕，主动方快速取下其中一个，接受方因回血刺痛吸气", ["many clothespins", "removal pain", "deep skin indentations", "aftercare", "consensual"], people="双人", orientation="女女", role_slots=["照护角色", "接受角色"], contact_points=["木质衣夹", "大腿", "软手套"], camera="中景", sequence="结束", rating="R18", intensity="强化", draw_prompt="exactly 2 separate adult anime women in one continuous aftercare scene; one sits draped in a soft blanket with several tightly attached wooden clothespins in a row across the outer thigh, leaving deep red compression marks, while the other kneels beside her wearing soft gloves and snaps one clothespin open to remove it; the receiver inhales sharply from the returning sting; both complete bodies visible, no medical equipment, no extra people, no collage"),
-    _pose_preset("hair_pull_kneeling_consensual", "痛感玩法", "跪姿强力后拉", "接受方成年角色跪坐在软垫上，主动方从侧后方抓住整束头发向后上方拉动，颈部和脊柱被迫后弓，接受方闭眼皱眉", ["hair pulling", "kneeling", "firm backward pull", "arched neck", "pain reaction", "consensual"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["整束头发", "手部", "膝部与软垫"], camera="全身", sequence="进行中", rating="R18", intensity="极限", draw_prompt="exactly 2 separate adult anime characters in one continuous indoor scene; the receiving adult kneels on a soft cushion while the giving adult grips a thick lock of hair close to the scalp and pulls firmly backward and upward, forcing the neck to stretch and the spine into a sharp arch; the receiver closes their eyes and grimaces in a consensual pain reaction; both complete bodies visible, no restraints, no extra people, no collage"),
-    _pose_preset("love_bite_shoulder_consensual", "痛感玩法", "肩头深咬", "两名成年角色紧贴站立，主动方用力咬住接受方肩头并保持压力，牙齿压陷皮肤并留下深红紫咬痕，接受方因疼痛绷紧手臂", ["hard biting", "shoulder", "deep love bite", "teeth indentation", "bruised mark", "consensual"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["牙齿", "肩头", "手臂"], camera="中景", sequence="进行中", rating="R18", intensity="极限", draw_prompt="exactly 2 separate adult anime characters standing close in one continuous indoor scene; the giving adult clamps their teeth hard into the other adult's shoulder with visible skin compression and holds the bite while gripping the receiver tightly; a deep red-purple bite mark forms and the receiver tenses with a consensual pain reaction; both complete bodies visible, no extra people, no collage"),
-    _pose_preset("nail_scratch_thigh_consensual", "痛感玩法", "大腿深抓痕", "接受方成年角色抬腿坐在软垫上并绷紧大腿，主动方用指尖持续用力抓过皮肤，留下数道隆起的深红抓痕，接受方腿部弹动", ["hard nail scratching", "outer thigh", "raised red scratches", "skin indentation", "consensual"], people="双人", orientation="女女", role_slots=["主动角色", "接受角色"], contact_points=["指尖", "大腿外侧", "隆起抓痕"], camera="中景", sequence="进行中", rating="R18", intensity="极限", draw_prompt="exactly 2 separate adult anime women in one continuous indoor scene; one sits with one leg raised and thigh muscles tense while the other drags her fingernails firmly across the outer thigh, raising a set of parallel deep red scratch trails with visible skin indentation; the receiver's leg jerks and her face shows a consensual pain reaction; both complete bodies visible, no medical equipment, no extra people, no collage"),
-    _pose_preset("ice_cube_chest_abdomen_consensual", "痛感玩法", "冰压胸腹", "接受方成年角色仰卧并绷紧胸腹，主动方将冰块用力压在同一点后沿锁骨下方拖向腹部，皮肤留下泛红低温痕，接受方颤抖吸气", ["ice cube", "deep cold pressure", "chest", "abdomen", "red cold flush", "sensation pain", "consensual"], people="双人", orientation="女女", role_slots=["主动角色", "接受角色"], contact_points=["手与冰块", "锁骨下方", "腹部"], camera="中景", sequence="进行中", rating="R18", intensity="极限", draw_prompt="exactly 2 separate adult anime women in one continuous indoor scene; one lies on her back with chest and abdominal muscles contracted while the other presses an ice cube firmly against the skin below the collarbone and drags it slowly toward the abdomen, leaving a wet red cold flush in its path; the receiver shivers and arches with a sharp consensual pain reaction; both complete bodies visible, no medical equipment, no extra people, no collage"),
+    _pose_preset("impact_spanking_standing_wall_consensual", "痛感玩法", "墙前站立重拍", "接受方成年角色双手扶墙并主动绷紧臀部，主动方以空手完成有力拍击，掌面刚离开皮肤，接受方因痛感咬唇皱眉", ["spanking", "standing wall", "hard open-hand spanking", "impact play", "red hand marks", "consensual"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["手掌", "臀部外侧", "墙面与手掌"], camera="全身", sequence="进行中", rating="R18", intensity="极限", draw_prompt="two adult anime characters in one continuous room scene; the receiving adult braces both hands against a plain wall with hips slightly extended while the giving adult follows through with a firm open-hand spanking strike across the outer buttock; visible skin compression and fresh red hand marks, the receiver's jaw tightens in a consensual pain reaction; both complete bodies visible, no restraints"),
+    _pose_preset("impact_paddle_padded_bench_consensual", "痛感玩法", "软凳皮拍重击", "接受方成年角色俯身扶凳，主动方以硬质皮拍完成有力击打，臀部受压并出现短时红肿与红痕", ["hard leather paddle", "padded bench", "heavy impact play", "visible red welt", "consensual"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["硬质皮拍", "臀部外侧", "手掌与软凳"], camera="全身", sequence="进行中", rating="R18", intensity="极限", draw_prompt="two adult anime characters in one continuous indoor scene; the receiving adult bends forward with both hands gripping a padded bench while the giving adult drives a hard leather paddle into the outer buttock with clear follow-through; the skin compresses under the paddle and shows a fresh raised red welt, the receiver lurches forward with a sharp consensual pain reaction; both complete bodies visible, no machinery"),
+    _pose_preset("impact_flogger_outer_thigh_consensual", "痛感玩法", "多尾硬鞭大腿外侧", "接受方成年角色侧身站稳并绷紧腿部，主动方挥动多尾硬鞭让鞭梢集中落在大腿外侧，皮肤出现短时红肿条痕", ["heavy suede flogger", "outer thigh", "hard impact play", "raised red welts", "consensual"], people="双人", orientation="女女", role_slots=["主动角色", "接受角色"], contact_points=["多尾硬鞭", "大腿外侧", "手部"], camera="中景", sequence="进行中", rating="R18", intensity="极限", draw_prompt="two adult anime women in one continuous indoor scene; one braces with her trouser leg raised and thigh muscles taut while the other swings a heavy multi-tail suede flogger so several strands land together across the outer thigh; the leg jerks from the impact and fresh red welt lines appear on the skin, the receiver shows a strained consensual pain reaction; both complete bodies visible, no machinery"),
+    _pose_preset("impact_crop_inner_thigh_consensual", "痛感玩法", "短鞭内侧实击", "接受方成年角色坐在高凳上并绷紧大腿，主动方用短鞭鞭梢完成一记锐利击打，大腿弹动并留下清晰红痕", ["riding crop", "inner thigh", "sharp impact play", "raised red line", "consensual"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["短鞭鞭梢", "大腿内侧", "手部"], camera="中景", sequence="进行中", rating="R18", intensity="极限", draw_prompt="two adult anime characters in one continuous indoor scene; the receiving adult sits on a high stool with knees held apart and inner thigh muscles tensed while the giving adult lands a sharp riding-crop strike with the tip against the inner thigh; the leg flinches from the hard impact and a narrow raised red line forms immediately, the receiver's face shows a controlled consensual pain response; both complete bodies visible, no restraints"),
+    _pose_preset("wax_drip_thigh_consensual", "痛感玩法", "大腿叠层滴蜡", "接受方成年角色侧坐并绷紧大腿，主动方让低温热蜡连续落在同一区域，皮肤泛红并形成叠层蜡滴，接受方因灼热感吸气", ["wax play", "low temperature massage candle", "outer thigh", "layered hot wax", "sharp heat sensation", "consensual"], people="双人", orientation="女女", role_slots=["主动角色", "接受角色"], contact_points=["蜡烛", "叠层蜡滴", "大腿外侧"], camera="中景", sequence="进行中", rating="R18", intensity="极限", draw_prompt="two adult anime women in one continuous indoor scene; one sits sideways with the outer thigh held taut while the other tilts an unlit low-temperature massage candle and lets several streams of warm wax fall close together onto the same patch of skin, building a layered wax trail; the skin flushes red from the heat and the receiver gasps with a sharp consensual pain reaction; both complete bodies visible, no open flame"),
+    _pose_preset("wax_drip_abdomen_consensual", "痛感玩法", "腹部叠层滴蜡", "接受方成年角色仰卧并绷紧腹肌，主动方将低温热蜡连续滴在同一片腹部区域，皮肤泛红且蜡层逐渐叠加", ["wax play", "low temperature massage candle", "abdomen", "layered hot wax", "sharp heat sensation", "consensual"], people="双人", orientation="女女", role_slots=["主动角色", "接受角色"], contact_points=["蜡烛", "叠层蜡滴", "腹部"], camera="中景", sequence="进行中", rating="R18", intensity="极限", draw_prompt="two adult anime women in one continuous indoor scene; one lies on her back with abdominal muscles contracted while the other tilts an unlit low-temperature massage candle and releases a close sequence of warm wax drops onto the same area of the abdomen; the skin reddens from the heat and a layered wax patch forms, the receiver arches slightly with a sharp consensual pain reaction; both complete bodies visible, no open flame, no restraints"),
+    _pose_preset("nipple_clamp_light_pull_consensual", "痛感玩法", "乳夹重拉", "接受方成年角色跪坐并挺直上身，主动方握住细链向后上方持续施力，乳夹受力明显并使胸腹绷紧，接受方因刺痛弓背", ["weighted nipple clamps", "hard chain pull", "sensation pain", "visible tension", "consensual"], people="双人", orientation="女女", role_slots=["主动角色", "接受角色"], contact_points=["乳夹", "绷紧细链", "手指"], camera="中景", sequence="进行中", rating="R18", intensity="极限", draw_prompt="two adult anime women in one continuous indoor scene; the receiving woman kneels with her torso lifted while firmly attached decorative nipple clamps are connected by a taut chain that the other woman pulls firmly backward and upward; the chain is visibly under tension, the clamps lift the skin and the receiver arches with a sharp consensual pain reaction; both complete bodies visible, no machinery"),
+    _pose_preset("clothespin_removal_aftercare_consensual", "痛感玩法", "衣夹取下余痛", "接受方成年角色披着软毯坐好，大腿上排列多个木质衣夹并留下深压痕，主动方快速取下其中一个，接受方因回血刺痛吸气", ["many clothespins", "removal pain", "deep skin indentations", "aftercare", "consensual"], people="双人", orientation="女女", role_slots=["照护角色", "接受角色"], contact_points=["木质衣夹", "大腿", "软手套"], camera="中景", sequence="结束", rating="R18", intensity="强化", draw_prompt="two adult anime women in one continuous aftercare scene; one sits draped in a soft blanket with several tightly attached wooden clothespins in a row across the outer thigh, leaving deep red compression marks, while the other kneels beside her wearing soft gloves and snaps one clothespin open to remove it; the receiver inhales sharply from the returning sting; both complete bodies visible, no medical equipment"),
+    _pose_preset("hair_pull_kneeling_consensual", "痛感玩法", "跪姿强力后拉", "接受方成年角色跪坐在软垫上，主动方从侧后方抓住整束头发向后上方拉动，颈部和脊柱被迫后弓，接受方闭眼皱眉", ["hair pulling", "kneeling", "firm backward pull", "arched neck", "pain reaction", "consensual"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["整束头发", "手部", "膝部与软垫"], camera="全身", sequence="进行中", rating="R18", intensity="极限", draw_prompt="two adult anime characters in one continuous indoor scene; the receiving adult kneels on a soft cushion while the giving adult grips a thick lock of hair close to the scalp and pulls firmly backward and upward, forcing the neck to stretch and the spine into a sharp arch; the receiver closes their eyes and grimaces in a consensual pain reaction; both complete bodies visible, no restraints"),
+    _pose_preset("love_bite_shoulder_consensual", "痛感玩法", "肩头深咬", "两名成年角色紧贴站立，主动方用力咬住接受方肩头并保持压力，牙齿压陷皮肤并留下深红紫咬痕，接受方因疼痛绷紧手臂", ["hard biting", "shoulder", "deep love bite", "teeth indentation", "bruised mark", "consensual"], people="双人", orientation="男女", role_slots=["主动角色", "接受角色"], contact_points=["牙齿", "肩头", "手臂"], camera="中景", sequence="进行中", rating="R18", intensity="极限", draw_prompt="two adult anime characters standing close in one continuous indoor scene; the giving adult clamps their teeth hard into the other adult's shoulder with visible skin compression and holds the bite while gripping the receiver tightly; a deep red-purple bite mark forms and the receiver tenses with a consensual pain reaction; both complete bodies visible"),
+    _pose_preset("nail_scratch_thigh_consensual", "痛感玩法", "大腿深抓痕", "接受方成年角色抬腿坐在软垫上并绷紧大腿，主动方用指尖持续用力抓过皮肤，留下数道隆起的深红抓痕，接受方腿部弹动", ["hard nail scratching", "outer thigh", "raised red scratches", "skin indentation", "consensual"], people="双人", orientation="女女", role_slots=["主动角色", "接受角色"], contact_points=["指尖", "大腿外侧", "隆起抓痕"], camera="中景", sequence="进行中", rating="R18", intensity="极限", draw_prompt="two adult anime women in one continuous indoor scene; one sits with one leg raised and thigh muscles tense while the other drags her fingernails firmly across the outer thigh, raising a set of parallel deep red scratch trails with visible skin indentation; the receiver's leg jerks and her face shows a consensual pain reaction; both complete bodies visible, no medical equipment"),
+    _pose_preset("ice_cube_chest_abdomen_consensual", "痛感玩法", "冰压胸腹", "接受方成年角色仰卧并绷紧胸腹，主动方将冰块用力压在同一点后沿锁骨下方拖向腹部，皮肤留下泛红低温痕，接受方颤抖吸气", ["ice cube", "deep cold pressure", "chest", "abdomen", "red cold flush", "sensation pain", "consensual"], people="双人", orientation="女女", role_slots=["主动角色", "接受角色"], contact_points=["手与冰块", "锁骨下方", "腹部"], camera="中景", sequence="进行中", rating="R18", intensity="极限", draw_prompt="two adult anime women in one continuous indoor scene; one lies on her back with chest and abdominal muscles contracted while the other presses an ice cube firmly against the skin below the collarbone and drags it slowly toward the abdomen, leaving a wet red cold flush in its path; the receiver shivers and arches with a sharp consensual pain reaction; both complete bodies visible, no medical equipment"),
 
     # 双人扩张与器具协作扩充（12）
     _duo_r18_pose("partner_dilation_stage_two_guided", "双人玩法", "伴侣辅助二期扩张", "接受方仰卧抬膝，辅助方扶住一侧大腿并缓慢引导大型渐扩器具进入第二阶段，同时观察接受方反应", ["two adults", "partner assisted dilation", "stage two dilation", "large graduated dilator", "knees raised", "consensual", "uncensored"], orientation="女女", role_slots=["辅助角色", "接受角色"], contact_points=["手与渐扩器具", "手与大腿", "外阴"], action_prompt="the receiving adult lies on their back with knees raised while the other adult braces one thigh and guides a large graduated dilator in a slow stage-two dilation, watching for a consensual response", camera="中景", intensity="极限"),
@@ -2226,11 +2886,11 @@ POSE_PRESETS = [
     _duo_r18_pose("sm_predicament_clamp_dilation_hold_consensual", "痛感玩法", "夹持扩张双重保持", "接受方仰卧并被软垫阴唇夹保持轻微张力，辅助方同时维持大型渐扩器具和计时器，形成双重持续压力", ["labia clamps", "dilation hold", "timer", "combined predicament", "sustained stretch", "consensual"], orientation="女女", role_slots=["控制角色", "接受角色"], contact_points=["阴唇夹", "大型渐扩器具", "计时器"], action_prompt="the receiving adult lies back with padded labia clamps under light tension and a large dilator held in place while the other adult controls the position and watches a timer, the receiver gripping the cushion through the combined hold", camera="中景", intensity="极限"),
 
     # 非机械日常姿势扩充（5，源码完成，图片待生成）
-    _pose_preset("pose_window_glance_back", "单人构图", "窗边回眸", "角色侧坐在窗边，身体朝向窗外并回头看向镜头，头部与双脚完整可见", ["solo", "1girl", "seated on window bench", "looking back", "looking at viewer", "full body", "clear face"], people="单人", orientation="单人", role_slots=["主体"], body_separation=False, contact_points=["臀部与窗边座椅", "双脚与地面"], camera="全身", sequence="进行中", rating="普通", intensity="标准", draw_prompt="exactly one adult anime woman in one full-body composition, seated sideways on a window bench and turning her head back toward the viewer, complete head and both feet visible, clear unobstructed face, no crop, no machinery, no collage"),
-    _pose_preset("pose_kneeling_with_flowers", "单人展示", "跪坐捧花", "角色正面跪坐并双手捧花，花束位于胸前且不遮挡面部", ["solo", "1girl", "kneeling", "holding bouquet", "flowers in front of chest", "looking at viewer", "full body", "clear face"], people="单人", orientation="单人", role_slots=["主体"], body_separation=False, contact_points=["双手与花束", "膝部与软垫"], camera="全身", sequence="进行中", rating="普通", intensity="标准", draw_prompt="exactly one adult anime woman kneeling upright in one full-body composition, holding a bouquet in front of her chest without covering her face, complete head and both feet visible, clear expression, no machinery, no collage"),
-    _pose_preset("pose_shared_reading", "双人接触", "并肩共读", "两名成年角色并肩坐在一起共读一本书，肩部自然相靠", ["two adults", "sitting side by side", "shared reading", "holding one book", "shoulders touching", "full body", "clear faces"], people="双人", orientation="中性", role_slots=["角色A", "角色B"], body_separation=False, contact_points=["肩部", "双手与书本"], camera="全身", sequence="进行中", rating="普通", intensity="标准", draw_prompt="exactly 2 separate adult anime characters seated side by side and reading one open book together, shoulders gently touching, both complete bodies and faces visible, no machinery, no extra people, no collage"),
-    _pose_preset("pose_sofa_embrace", "常规", "沙发依偎", "一名角色靠坐在沙发上，另一名角色从侧面自然依偎并环抱肩部", ["two adults", "sofa", "leaning close", "affectionate embrace", "one arm around shoulder", "full body", "clear faces"], people="双人", orientation="中性", role_slots=["角色A", "角色B"], body_separation=False, contact_points=["肩部与手臂", "身体与沙发"], camera="全身", sequence="进行中", rating="普通", intensity="标准", draw_prompt="exactly 2 separate adult anime characters on a sofa, one seated upright while the other leans close from the side with one arm around the shoulders, both complete bodies and faces visible, no machinery, no extra people, no collage"),
-    _pose_preset("pose_slow_dance_embrace", "常规", "慢舞相拥", "两名成年角色保持站姿轻握慢舞，一只手搭肩、一只手扶腰，双脚完整可见", ["two adults", "slow dance", "standing embrace", "hand on shoulder", "hand at waist", "full body", "clear faces"], people="双人", orientation="中性", role_slots=["角色A", "角色B"], body_separation=False, contact_points=["手与肩部", "手与腰部", "双脚与地面"], camera="全身", sequence="进行中", rating="普通", intensity="标准", draw_prompt="exactly 2 separate adult anime characters in one continuous slow dance, standing chest to chest with one hand on a shoulder and one hand at the waist, both complete bodies, faces and feet visible, no machinery, no extra people, no collage"),
+    _pose_preset("pose_window_glance_back", "单人构图", "窗边回眸", "角色侧坐在窗边，身体朝向窗外并回头看向镜头，头部与双脚完整可见", ["solo", "1girl", "seated on window bench", "looking back", "looking at viewer", "full body", "clear face"], people="单人", orientation="单人", role_slots=["主体"], body_separation=False, contact_points=["臀部与窗边座椅", "双脚与地面"], camera="全身", sequence="进行中", rating="普通", intensity="标准", draw_prompt="one adult anime woman in one full-body composition, seated sideways on a window bench and turning her head back toward the viewer, complete head and both feet visible, clear unobstructed face, no crop, no machinery"),
+    _pose_preset("pose_kneeling_with_flowers", "单人展示", "跪坐捧花", "角色正面跪坐并双手捧花，花束位于胸前且不遮挡面部", ["solo", "1girl", "kneeling", "holding bouquet", "flowers in front of chest", "looking at viewer", "full body", "clear face"], people="单人", orientation="单人", role_slots=["主体"], body_separation=False, contact_points=["双手与花束", "膝部与软垫"], camera="全身", sequence="进行中", rating="普通", intensity="标准", draw_prompt="one adult anime woman kneeling upright in one full-body composition, holding a bouquet in front of her chest without covering her face, complete head and both feet visible, clear expression, no machinery"),
+    _pose_preset("pose_shared_reading", "双人接触", "并肩共读", "两名成年角色并肩坐在一起共读一本书，肩部自然相靠", ["two adults", "sitting side by side", "shared reading", "holding one book", "shoulders touching", "full body", "clear faces"], people="双人", orientation="中性", role_slots=["角色A", "角色B"], body_separation=False, contact_points=["肩部", "双手与书本"], camera="全身", sequence="进行中", rating="普通", intensity="标准", draw_prompt="two adult anime characters seated side by side and reading one open book together, shoulders gently touching, both complete bodies and faces visible, no machinery"),
+    _pose_preset("pose_sofa_embrace", "常规", "沙发依偎", "一名角色靠坐在沙发上，另一名角色从侧面自然依偎并环抱肩部", ["two adults", "sofa", "leaning close", "affectionate embrace", "one arm around shoulder", "full body", "clear faces"], people="双人", orientation="中性", role_slots=["角色A", "角色B"], body_separation=False, contact_points=["肩部与手臂", "身体与沙发"], camera="全身", sequence="进行中", rating="普通", intensity="标准", draw_prompt="two adult anime characters on a sofa, one seated upright while the other leans close from the side with one arm around the shoulders, both complete bodies and faces visible, no machinery"),
+    _pose_preset("pose_slow_dance_embrace", "常规", "慢舞相拥", "两名成年角色保持站姿轻握慢舞，一只手搭肩、一只手扶腰，双脚完整可见", ["two adults", "slow dance", "standing embrace", "hand on shoulder", "hand at waist", "full body", "clear faces"], people="双人", orientation="中性", role_slots=["角色A", "角色B"], body_separation=False, contact_points=["手与肩部", "手与腰部", "双脚与地面"], camera="全身", sequence="进行中", rating="普通", intensity="标准", draw_prompt="two adult anime characters in one continuous slow dance, standing chest to chest with one hand on a shoulder and one hand at the waist, both complete bodies, faces and feet visible, no machinery"),
 
     # 女性痛感与穿刺饰品玩法扩充（20，源码完成，图片待生成）
     _solo_r18_pose(
@@ -3300,15 +3960,12 @@ for _adult_pose in pose_presets_r18_20261102.POSE_PRESET_DEFINITIONS:
                 rating="R18",
                 intensity="强化",
                 draw_prompt=(
-                    "exactly 3 people, 3 separate bodies, all adult anime "
-                    "characters, one adult woman and two adult men, in one "
-                    "continuous scene; "
+                    "all adult anime characters, one adult woman and two adult "
+                    "men, in one continuous scene; "
                     + _adult_pose["action_prompt"]
-                    + "; three complete bodies, exactly one head, two arms and "
-                    "two legs per character, wide shot, clear separate silhouettes, "
-                    "clear contact points, uncensored stylized anatomy, "
-                    "no extra people, no missing people, no merged bodies, "
-                    "no fused bodies"
+                    + "; three complete bodies visible, wide shot, clear separate "
+                    "silhouettes, clear contact points, uncensored stylized anatomy, "
+                    "not merged into one body"
                 ),
             )
         )
@@ -3337,11 +3994,10 @@ SOLO_R18_POSE_IDS = tuple(
 )
 
 _GROUP_PROMPT_SUFFIX = (
-    "single continuous scene with anime rendering, every character has exactly one head, two arms, and two legs, "
-    "fully independent anime characters with opaque natural skin and clothing, "
+    "single continuous scene with anime rendering, "
+    "every character has a fully independent complete body, "
+    "opaque natural skin and clothing, "
     "visible expressive faces, separate opaque bodies with clear silhouettes, "
-    "no mannequin, no transparent body, no plastic suit, no transparent overlays, "
-    "no duplicate limbs, no extra limbs, no fused bodies"
 )
 
 
@@ -3578,9 +4234,10 @@ def _refine_prompt_legacy(
         f"预设体位标签：{pose_line}\n"
         f"用户要求：{requirements or '无'}\n"
         "要求：\n"
-        "1. 输出完整英文提示词，保留/补充 R18 与体位标签，不要省略。\n"
-        "2. 多角色时按 男A、男B、女A 等分别归组；单角色用 角色 或直接归入 人物。\n"
-        '3. 输出 JSON 格式：{"prompt":"...","groups":[{"label":"男A","items":["tag",...]},{"label":"动作","items":[...]},{"label":"服装","items":[...]},{"label":"场景","items":[...]},{"label":"画风","items":[...]},{"label":"质量","items":[...]}]}。\n'
+        "1. 用户要求优先于现有提示词：用户明确说去掉某个标签，就必须从结果里删掉，不能用近义词补回来；用户没提到的标签尽量原样保留。\n"
+        "2. 输出完整英文提示词，保留/补充 R18 与体位标签，不要省略（用户明确要求去掉的除外）。\n"
+        "3. 多角色时按 男A、男B、女A 等分别归组；单角色用 角色 或直接归入 人物。\n"
+        '4. 输出 JSON 格式：{"prompt":"...","groups":[{"label":"男A","items":["tag",...]},{"label":"动作","items":[...]},{"label":"服装","items":[...]},{"label":"场景","items":[...]},{"label":"画风","items":[...]},{"label":"质量","items":[...]}]}。\n'
         "只输出 JSON，不要输出解释。"
     )
     data: dict | None = None

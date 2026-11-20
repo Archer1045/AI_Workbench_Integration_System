@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import json
 import re
 import threading
 import time
@@ -136,6 +138,19 @@ def _prompt_llm_lease():
 def _prompt_image_lease(payload: dict = Body(...)):
     mode = str(payload.get("mode") or "vlm").strip().lower()
     kind = "prompt_wd14" if mode == "wd14" else "prompt_vlm"
+    # 命中缓存时不占用 GPU/模型资源，直接放行：否则重复上传同一张图会被 409 拦住，
+    # 缓存也就形同虚设。
+    digest = ""
+    try:
+        data = str(payload.get("image_base64") or "")
+        if "," in data:
+            data = data.split(",", 1)[1]
+        digest = hashlib.sha256(base64.b64decode(data)).hexdigest()
+    except Exception:  # noqa: BLE001
+        digest = ""
+    if digest and database.find_prompt_cache(digest, mode):
+        yield
+        return
     with task_registry.resource_scope(
         kind,
         task_resources.for_kind(kind),
@@ -370,12 +385,29 @@ def from_image(
         if not prompt_agent.is_available():
             raise HTTPException(status_code=503, detail="Ollama 未启动")
 
-    # 上传图片保存到 prompt_inputs，方便后续追溯
+    # 上传图片保存到 prompt_inputs，方便后续追溯；对话工作台（folder=chat）单独子目录，避免和表单反推混在一起
+    folder = str(payload.get("folder") or "default").strip().lower()
+    if folder not in ("default", "chat"):
+        raise HTTPException(status_code=400, detail="folder 必须是 default 或 chat")
     prompt_inputs = AI_PRODUCT_DIR / "prompt_inputs"
+    if folder == "chat":
+        prompt_inputs = prompt_inputs / "chat"
     prompt_inputs.mkdir(parents=True, exist_ok=True)
     safe_name = Path(filename).name
     saved_image = prompt_inputs / f"{time.strftime('%Y%m%d_%H%M%S')}_{safe_name}"
     saved_image.write_bytes(image_bytes)
+
+    # 同一张原图 + 同一模式直接回放上次结果，省掉一次 60~210 秒的 LLM 调用。
+    image_hash = hashlib.sha256(image_bytes).hexdigest()
+    cached = database.find_prompt_cache(image_hash, mode)
+    if cached:
+        cached["prompt_translation"] = translate_text(str(cached.get("prompt") or ""))
+        cached["cached"] = True
+        # 回放也保留一份配置快照，标明这次没有真的调用模型。
+        config_snapshot = dict(cached.get("config") or {})
+        config_snapshot.update({"cached": True, "elapsed_seconds": 0.0})
+        cached["config"] = config_snapshot
+        return cached
 
     started_at = database.now_iso()
     started_ts = time.time()
@@ -392,12 +424,25 @@ def from_image(
             raise HTTPException(status_code=403, detail="该内容被禁止生成")
         if content_restriction_enabled() and (content_filter.is_nsfw(description) or content_filter.is_nsfw(prompt)):
             raise HTTPException(status_code=403, detail="内容限制已开启，已阻止该请求")
+        result["prompt_translation"] = translate_text(prompt)
+        result["requested_mode"] = mode
+        # 结果配置留痕：后续对比「同一张图不同模式/阈值」时，不用再靠时间戳去猜。
+        elapsed_seconds = round(time.time() - started_ts, 2)
+        result["config"] = {
+            "mode": mode,
+            "threshold": wd14_threshold,
+            "model_label": model_name,
+            "vlm_model": str(analysis.get("vlm_model") or ""),
+            "elapsed_seconds": elapsed_seconds,
+            "cached": False,
+        }
         database.insert_prompt_record(
             "image", None, str(saved_image), result.get("description"),
             result.get("prompt"), model_name, "success",
             started_at, database.now_iso(), round(time.time() - started_ts, 2),
+            image_hash=image_hash,
+            result_json=json.dumps(result, ensure_ascii=False),
         )
-        result["prompt_translation"] = translate_text(prompt)
         return result
     except Exception as exc:  # noqa: BLE001
         database.insert_prompt_record(
@@ -405,6 +450,30 @@ def from_image(
             started_at, database.now_iso(), round(time.time() - started_ts, 2),
         )
         raise _llm_http_error(exc, "图片反推") from exc
+
+
+@router.post("/api/prompt/from-caption")
+def from_caption(payload: dict = Body(...)):
+    """按手写或修改后的结构化描述重新生成分槽标签，不重跑视觉模型。"""
+    if not prompt_agent.is_available():
+        raise HTTPException(status_code=503, detail="Ollama 未启动")
+    wd14_raw = payload.get("wd14_tags") or []
+    if not isinstance(wd14_raw, list) or not all(isinstance(item, str) for item in wd14_raw):
+        raise HTTPException(status_code=422, detail="wd14_tags 必须是字符串数组")
+    rating = str(payload.get("rating") or "sfw").strip().lower()
+    if rating not in ("sfw", "suggestive", "r18", "unknown"):
+        raise HTTPException(status_code=422, detail="rating 不合法")
+    try:
+        result = prompt_agent.from_caption(payload.get("details"), wd14_raw, rating)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    prompt = result.get("prompt") or ""
+    if content_filter.is_hard_blocked(prompt):
+        raise HTTPException(status_code=403, detail="该内容被禁止生成")
+    if content_restriction_enabled() and content_filter.is_nsfw(prompt):
+        raise HTTPException(status_code=403, detail="内容限制已开启，已阻止该请求")
+    result["prompt_translation"] = translate_text(prompt)
+    return result
 
 
 @router.post("/api/prompt-agent/split")
@@ -695,6 +764,17 @@ def expression_presets_api(
     }
 
 
+@router.get("/api/prompt-agent/expression-images/{filename}")
+def expression_image(filename: str):
+    """返回已生成的表情示意图（不存在则 404）。"""
+    from fastapi.responses import FileResponse
+
+    path = expression_presets.IMAGE_DIR / filename
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="image not found")
+    return FileResponse(path)
+
+
 @router.get("/api/prompt-agent/water-presets")
 def water_presets_api(
     keyword: str = "",
@@ -735,6 +815,17 @@ def water_presets_api(
         "targets": list(water_presets.TARGETS),
         "restricted": content_restriction_enabled(),
     }
+
+
+@router.get("/api/llm/cloud")
+def get_llm_cloud() -> dict:
+    """文本环节是否走 DeepSeek，以及 API key 是否已配置。"""
+    return llm.cloud_status()
+
+
+@router.post("/api/llm/cloud")
+def set_llm_cloud(payload: dict = Body(...)) -> dict:
+    return llm.set_cloud_enabled(bool(payload.get("enabled")))
 
 
 @router.get("/api/runtime-config")

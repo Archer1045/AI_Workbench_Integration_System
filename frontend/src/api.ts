@@ -1682,6 +1682,8 @@ export interface ExpressionPreset {
   nsfw?: boolean;
   source?: string;
   aliases?: string[];
+  thumbnail?: string | null;
+  image?: string | null;
 }
 
 export interface WaterPreset {
@@ -1836,18 +1838,63 @@ export interface RecordsResult {
   items: Record<string, unknown>[];
 }
 
+export interface PromptSlotTag {
+  tag: string;
+  source: string;
+  evidence: string;
+}
+
+export interface PromptSlotTags {
+  quality: PromptSlotTag[];
+  appearance: PromptSlotTag[];
+  clothing: PromptSlotTag[];
+  pose_or_action: PromptSlotTag[];
+  expression: PromptSlotTag[];
+  scene: PromptSlotTag[];
+  lighting: PromptSlotTag[];
+  style: PromptSlotTag[];
+  camera: PromptSlotTag[];
+  negative: PromptSlotTag[];
+}
+
+export interface PromptCaptionDetails {
+  garment_type?: string;
+  appearance?: string[];
+  clothing?: string[];
+  pose_or_action?: string[];
+  expression?: string[];
+  scene?: string[];
+  lighting?: string[];
+  style?: string[];
+  camera?: string[];
+  negative?: string[];
+  palette?: string[];
+}
+
 export interface PromptAgentResult {
   description?: string;
   prompt?: string;
   prompt_translation?: string;
   source_text?: string;
   filename?: string;
+  details?: PromptCaptionDetails;
+  slot_tags?: PromptSlotTags;
+  cached?: boolean;
+  config?: {
+    mode?: string;
+    threshold?: number;
+    model_label?: string;
+    vlm_model?: string;
+    elapsed_seconds?: number;
+    cached?: boolean;
+  };
   analysis?: {
     mode?: 'vlm' | 'wd14' | 'hybrid';
     model_label?: string;
     rating?: string;
     vlm_model?: string;
     wd14_error?: string;
+    counts?: { girls: number; boys: number; others: number; total: number };
     wd14?: {
       tags?: string[];
       general_tags?: string[];

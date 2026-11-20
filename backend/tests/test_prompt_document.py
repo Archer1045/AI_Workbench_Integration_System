@@ -111,7 +111,9 @@ def test_duo_pose_requires_two_characters_and_adds_people_constraint():
         "version": 1,
     }
     resolved = prompt_document.resolve_document(document)
-    assert "exactly two people, two separate bodies" in resolved["prompt"]
+    # 2026-11-19：双人姿势不再拼 "exactly two people, two separate bodies"（实测会诱发
+    # 多余人物），人数改由 Danbooru 标准计数标签表达；该体位为男女双人。
+    assert "1girl, 1boy" in resolved["prompt"]
 
     document["characters"] = document["characters"][:1]
     invalid = prompt_document.resolve_document(document)
@@ -155,7 +157,8 @@ def test_body_profiles_default_to_none_and_resolve_independently():
     second_height = prompt.index("for the second girl (Second): petite adult woman")
     second_build = prompt.index("for the second girl (Second): curvy adult woman")
 
-    assert first_appearance < first_height < first_build < first_clothing
+    # 装配顺序为 clothing -> appearance -> body_profile，服装先于外观与身材描述。
+    assert first_clothing < first_appearance < first_height < first_build
     assert second_height < second_build
     assert resolved["blocked"] is False
 
@@ -459,11 +462,11 @@ def test_extended_fields_and_props_resolve_in_stable_order():
         "cool",
         "dramatic",
         "keep both faces visible",
-        "for the first girl (Hero): long hair",
         "for the first girl (Hero): white dress",
         "for the first girl (Hero): black heels",
         "for the first girl (Hero): wet",
         "for the first girl (Hero): book",
+        "for the first girl (Hero): long hair",
         "for the first girl (Hero): tattoo",
         "for the first girl (Hero): standing",
         "for the first girl (Hero): soft smile",

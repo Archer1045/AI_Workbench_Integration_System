@@ -11,6 +11,20 @@ def _env(key: str, default: str) -> str:
     return value or default
 
 
+def _windows_user_env(key: str) -> str:
+    """进程环境没有时，从 Windows 用户环境变量兜底（设置后需重启进程）。"""
+    if os.name != "nt":
+        return ""
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as handle:
+            value, _ = winreg.QueryValueEx(handle, key)
+        return str(value).strip()
+    except Exception:
+        return ""
+
+
 def _env_int(key: str, default: int) -> int:
     try:
         return int(_env(key, str(default)))
@@ -118,8 +132,9 @@ OLLAMA_HOST, OLLAMA_PORT = _endpoint_parts(OLLAMA_BASE, OLLAMA_HOST, OLLAMA_PORT
 LOCAL_CHAT_MODEL = _env("LOCAL_CHAT_MODEL", "qwen3:8b")
 GAME_ASSISTANT_LOCAL_MODEL = _env("GAME_ASSISTANT_LOCAL_MODEL", LOCAL_CHAT_MODEL)
 DEEPSEEK_BASE_URL = _env("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1").rstrip("/")
-DEEPSEEK_API_KEY = _env("DEEPSEEK_API_KEY", "")
+DEEPSEEK_API_KEY = _env("DEEPSEEK_API_KEY", "") or _windows_user_env("DEEPSEEK_API_KEY")
 DEEPSEEK_MODEL = _env("DEEPSEEK_MODEL", "deepseek-chat")
+DEEPSEEK_VISION_MODEL = _env("DEEPSEEK_VISION_MODEL", "deepseek-flash")
 GAME_ASSISTANT_LLM_TIMEOUT = _env_int("GAME_ASSISTANT_LLM_TIMEOUT", 180)
 GAME_ASSISTANT_EXTRACT_MAX_TOKENS = _env_int(
     "GAME_ASSISTANT_EXTRACT_MAX_TOKENS", 8000

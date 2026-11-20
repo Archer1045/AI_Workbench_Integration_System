@@ -104,24 +104,46 @@ def pose_core_tags(preset: dict[str, Any]) -> list[str]:
     return [fallback[:180]] if fallback else []
 
 
+def _people_count(preset: dict[str, Any]) -> int:
+    if preset.get("people") == "单人":
+        return 1
+    if preset.get("people") == "双人":
+        return 2
+    return len(preset.get("role_slots") or [])
+
+
 def pose_people_prompt(preset: dict[str, Any]) -> str:
+    """用 Danbooru 标准计数标签表达人数。
+
+    2026-11-19 实测：exactly N people / N separate bodies 会诱发多余人物（2 人变 4 人分身），
+    exactly one head 会把画面画成无头人台，这些硬计数全部弃用；
+    人数改由 1girl / 2girls / 1girl, 1boy 这类标签表达。
+    """
     explicit = str(preset.get("people_prompt") or "").strip()
     if explicit:
         return explicit
-    fallback_count = (
-        1
-        if preset.get("people") == "单人"
-        else 2
-        if preset.get("people") == "双人"
-        else len(preset.get("role_slots") or [])
-    )
-    count = int(preset.get("people_count") or fallback_count or 0)
-    number = _PEOPLE_NUMBER_WORDS.get(count)
+    count = _people_count(preset)
+    if count <= 0:
+        return ""
     if count == 1:
-        return "exactly 1 person"
-    if number:
-        return f"exactly {number} people, {number} separate bodies"
-    return ""
+        return "solo"
+    roles = [str(item) for item in (preset.get("role_slots") or [])]
+    girls = sum(1 for role in roles if "女" in role)
+    boys = sum(1 for role in roles if "男" in role)
+    if girls + boys == 0:
+        orientation = str(preset.get("orientation") or "")
+        if orientation == "女女":
+            girls = count
+        elif orientation == "男女":
+            girls, boys = 1, count - 1
+        else:
+            return ""
+    parts = []
+    if girls:
+        parts.append(f"{girls}girls" if girls > 1 else "1girl")
+    if boys:
+        parts.append(f"{boys}boys" if boys > 1 else "1boy")
+    return ", ".join(parts)
 
 
 # 躺卧类姿势的关键词（用于追加取景约束，避免横向构图被裁切）

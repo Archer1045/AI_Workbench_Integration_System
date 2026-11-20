@@ -537,6 +537,161 @@ def _submit_graph(
     raise TimeoutError(f"ComfyUI generation timeout: {prompt_id}")
 
 
+def build_img2img_workflow(
+    *,
+    source_image: str,
+    prompt: str,
+    negative_prompt: str,
+    model_name: str = DEFAULT_MODEL,
+    loras: list[str] | None = None,
+    seed: int | None = None,
+    steps: int = config.DRAW_DEFAULT_STEPS,
+    cfg: float = config.DRAW_DEFAULT_CFG,
+    denoise: float = 0.6,
+    lora_strength_model: float = config.DRAW_DEFAULT_LORA_STRENGTH_MODEL,
+    lora_strength_clip: float = config.DRAW_DEFAULT_LORA_STRENGTH_CLIP,
+    lora_strengths: dict | None = None,
+) -> tuple[dict, int]:
+    """Build a whole-image img2img graph: 全部重绘、没有蒙版，denoise 控制偏离原图的程度。"""
+    generation_specs.require_workflow_supported(model_name)
+    graph: dict = {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": model_name, "weight_dtype": "default"}},
+        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": CLIP_NAME, "type": "stable_diffusion", "device": "default"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": VAE_NAME}},
+        "4": {"class_type": "LoadImage", "inputs": {"image": source_image}},
+        # 整图 img2img 不需要 mask：原图直接编码成 latent，靠 KSampler 的 denoise 决定改多少
+        "5": {"class_type": "VAEEncode", "inputs": {"pixels": ["4", 0], "vae": ["3", 0]}},
+    }
+
+    cleaned_prompt, prompt_loras = _clean_wlr_tags(str(prompt or ""))
+    cleaned_negative, _ = _clean_wlr_tags(str(negative_prompt or ""))
+    selected: dict[str, dict] = {}
+
+    def lora_strength(name: str, key: str, fallback: float) -> float:
+        if lora_strengths and name in lora_strengths and key in lora_strengths[name]:
+            try:
+                return float(lora_strengths[name][key])
+            except (TypeError, ValueError):
+                pass
+        return fallback
+
+    def add_lora(name: str, model_w: str = "", clip_w: str = "") -> None:
+        fname = name if name.endswith(".safetensors") else name + ".safetensors"
+        entry = selected.setdefault(
+            fname,
+            {
+                "strength_model": lora_strength(fname, "model", lora_strength_model),
+                "strength_clip": lora_strength(fname, "clip", lora_strength_clip),
+            },
+        )
+        if model_w:
+            entry["strength_model"] = float(model_w)
+        if clip_w:
+            entry["strength_clip"] = float(clip_w)
+
+    for name in loras or []:
+        add_lora(str(name))
+    for stem, model_w, clip_w, _trigger_w in prompt_loras:
+        add_lora(stem, model_w, clip_w)
+
+    model_src = "1"
+    clip_src = "2"
+    clip_output = 0
+    node_id = 17
+    for fname, strengths in selected.items():
+        if not (LORAS_DIR / fname).exists():
+            continue
+        graph[str(node_id)] = {
+            "class_type": "LoraLoader",
+            "inputs": {
+                "model": [model_src, 0],
+                "clip": [clip_src, clip_output],
+                "lora_name": fname,
+                "strength_model": strengths["strength_model"],
+                "strength_clip": strengths["strength_clip"],
+            },
+        }
+        model_src = str(node_id)
+        clip_src = str(node_id)
+        clip_output = 1
+        node_id += 1
+
+    graph["10"] = {
+        "class_type": "CLIPTextEncode",
+        "inputs": {"clip": [clip_src, clip_output], "text": cleaned_prompt.strip()},
+    }
+    graph["11"] = {
+        "class_type": "CLIPTextEncode",
+        "inputs": {"clip": [clip_src, clip_output], "text": cleaned_negative.strip()},
+    }
+    if seed is None:
+        seed = random.randint(0, 2**63 - 1)
+    graph["12"] = {
+        "class_type": "KSampler",
+        "inputs": {
+            "model": [model_src, 0],
+            "positive": ["10", 0],
+            "negative": ["11", 0],
+            "latent_image": ["5", 0],
+            "seed": int(seed),
+            "steps": max(1, min(60, int(steps))),
+            "cfg": float(cfg),
+            "sampler_name": "euler",
+            "scheduler": "simple",
+            "denoise": max(0.2, min(1.0, float(denoise))),
+        },
+    }
+    graph["13"] = {"class_type": "VAEDecode", "inputs": {"samples": ["12", 0], "vae": ["3", 0]}}
+    graph["15"] = {
+        "class_type": "SaveImage",
+        "inputs": {"images": ["13", 0], "filename_prefix": "studio/img2img"},
+    }
+    return graph, int(seed)
+
+
+def generate_img2img(
+    *,
+    source_image: str,
+    prompt: str,
+    negative_prompt: str,
+    model_name: str = DEFAULT_MODEL,
+    loras: list[str] | None = None,
+    seed: int | None = None,
+    steps: int = config.DRAW_DEFAULT_STEPS,
+    cfg: float = config.DRAW_DEFAULT_CFG,
+    denoise: float = 0.6,
+    lora_strength_model: float = config.DRAW_DEFAULT_LORA_STRENGTH_MODEL,
+    lora_strength_clip: float = config.DRAW_DEFAULT_LORA_STRENGTH_CLIP,
+    lora_strengths: dict | None = None,
+    output_dir: str | None = None,
+    timeout: int | None = None,
+    cancel_event: threading.Event | None = None,
+) -> dict:
+    """Generate one img2img candidate from a reference image."""
+    graph, seed = build_img2img_workflow(
+        source_image=source_image,
+        prompt=prompt,
+        negative_prompt=negative_prompt,
+        model_name=model_name,
+        loras=loras,
+        seed=seed,
+        steps=steps,
+        cfg=cfg,
+        denoise=denoise,
+        lora_strength_model=lora_strength_model,
+        lora_strength_clip=lora_strength_clip,
+        lora_strengths=lora_strengths,
+    )
+    return _submit_graph(
+        graph,
+        seed=seed,
+        output_dir=output_dir,
+        timeout=timeout or config.COMFY_GENERATE_TIMEOUT,
+        filename_prefix="img2img",
+        cancel_event=cancel_event,
+    )
+
+
 def generate_inpaint(
     *,
     source_image: str,

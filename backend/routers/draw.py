@@ -33,6 +33,7 @@ from comfy_worker import (
     _read_safetensors_header,
     classify_lora_purpose,
     generate,
+    generate_img2img,
     generate_inpaint,
     list_diffusion_models,
     list_loras,
@@ -228,22 +229,49 @@ def _new_retry_seed(current_seed: int | None) -> int:
 
 
 def _strengthen_people_prompt(prompt: str, expected: int) -> str:
-    """为人数或群交姿势不符的重试候选补充明确构图约束。"""
+    """为人数或群交姿势不符的重试候选补充构图约束。
+
+    2026-11-19 实测：exactly N people / every character has exactly one head /
+    no extra people 这类硬计数会诱发多余的半透明分身，甚至把画面画成无头人台，
+    这里只保留描述性的构图约束。
+    """
+    body = "body" if expected == 1 else "bodies"
     suffix = (
-        f"exactly {expected} separate people in one wide shot, "
-        f"{expected} fully visible distinct bodies, "
-        "single continuous scene, every character has exactly one head, two arms, and two legs, "
+        f"{expected} fully visible distinct {body} in one continuous wide shot, "
         "clear separated silhouettes, opaque bodies, "
-        "preserve every specified character position, contact point, and action exactly as written, "
-        "do not change the pose or roles, do not merge bodies, "
-        "no extra people, no missing people, no duplicated characters, no duplicate limbs"
+        "preserve every specified character position, contact point, and action, "
+        "separate bodies with clear gaps"
     )
     return f"{prompt.rstrip(' ,')}, {suffix}"
 
 
-def _people_count_mismatch(review: dict | None, expected: int | None) -> bool:
+# 镜像、拼接、角色设定图会让同一个角色出现多次，不能按多人判定。
+_MULTI_VIEW_MARKERS = (
+    "reflection",
+    "mirror",
+    "multiple views",
+    "character sheet",
+    "collage",
+    "split screen",
+    "two views",
+)
+
+
+def _is_multi_view_prompt(prompt: str) -> bool:
+    """判断提示词是否描述镜像、拼图或多视图构图。"""
+    lowered = (prompt or "").lower()
+    return any(marker in lowered for marker in _MULTI_VIEW_MARKERS)
+
+
+def _people_count_mismatch(
+    review: dict | None,
+    expected: int | None,
+    prompt: str = "",
+) -> bool:
     """判断视觉复核结果是否属于可重试的人数不符。"""
-    if expected is None or expected < PEOPLE_GUARD_MIN_COUNT or not review:
+    if expected is None or expected < 1 or not review:
+        return False
+    if prompt and _is_multi_view_prompt(prompt):
         return False
     if review.get("ok") is not False:
         return False
@@ -283,7 +311,7 @@ def _guard_failure_reason(
     prompt: str,
 ) -> str:
     """返回当前候选未通过守门的原因；通过时返回空字符串。"""
-    if _people_count_mismatch(review, expected):
+    if _people_count_mismatch(review, expected, prompt):
         reason = review.get("reason") if review else ""
         return str(reason or "character_count")
     if _multiple_same_mismatch(review):
@@ -447,7 +475,7 @@ def _generate_with_people_guard(
         lora_strengths,
     )
     review = _maybe_visual_review(result.get("saved_path"), prompt)
-    if expected is None or expected < PEOPLE_GUARD_MIN_COUNT:
+    if expected is None or expected < 1:
         return result, review, None
 
     guard = {
@@ -974,16 +1002,23 @@ def _resolve_draw_document(
 def _expected_count(prompt: str) -> int | None:
     """从提示词中解析期望角色数：优先按性别汇总，再识别 people 数量词。"""
     lowered = prompt.lower().replace(" ", "")
-    girl = 0
-    boy = 0
+    girl_counts: set[int] = set()
+    boy_counts: set[int] = set()
     for match in re.finditer(r"(\d+)(girls?|boys?|women?|men?)", lowered):
         value = int(match.group(1))
         if match.group(2).startswith(("girl", "woman")):
-            girl = max(girl, value)
+            girl_counts.add(value)
         else:
-            boy = max(boy, value)
+            boy_counts.add(value)
+    if len(girl_counts) > 1 or len(boy_counts) > 1:
+        # 人数标签自相矛盾（如 1girl 与 2girls 并存）时不做守门，避免默默按最大值判定。
+        return None
+    girl = max(girl_counts, default=0)
+    boy = max(boy_counts, default=0)
     total = girl + boy
     if total > 0:
+        if "solo" in lowered and total != 1:
+            return None
         return total
     if "solo" in lowered:
         return 1
@@ -2439,6 +2474,80 @@ def _run_inpaint_job(job_id: str) -> None:
         except Exception:
             pass
         _cleanup_inpaint_inputs(job)
+
+
+@router.post("/api/draw/img2img")
+def create_img2img(payload: dict = Body(...)):
+    """整图 img2img：拿一张参考图当底，按 prompt 重绘整张，denoise 控制偏离程度。"""
+    source_id, source_path, width, height, source_record_id = _resolve_inpaint_source(payload)
+    prompt, negative_prompt, prompt_document_json = _resolve_draw_document(
+        str(payload.get("prompt") or ""),
+        payload.get("prompt_document"),
+        str(payload.get("negative_prompt") or ""),
+    )
+    prompt, negative_prompt = _prepare_prompts(prompt, negative_prompt)
+    model = _validate_model(payload.get("model"))
+    loras = _ensure_turbo_lora(payload.get("loras") or [])
+    _validate_lora_compatibility(loras)
+    try:
+        denoise = float(payload.get("denoise", 0.6))
+        steps = int(payload.get("steps", config.DRAW_DEFAULT_STEPS))
+        cfg = float(payload.get("cfg", config.DRAW_DEFAULT_CFG))
+        lora_strength_model = float(payload.get("lora_strength_model", config.DRAW_DEFAULT_LORA_STRENGTH_MODEL))
+        lora_strength_clip = float(payload.get("lora_strength_clip", config.DRAW_DEFAULT_LORA_STRENGTH_CLIP))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="重绘参数格式不正确") from None
+    if denoise < 0.2 or denoise > 1.0:
+        raise HTTPException(status_code=400, detail="denoise 必须在 0.2-1.0 之间")
+    if steps < 1 or steps > 60:
+        raise HTTPException(status_code=400, detail="步数必须在 1-60 之间")
+    if cfg < 0 or cfg > 30:
+        raise HTTPException(status_code=400, detail="CFG 必须在 0-30 之间")
+    raw_seed = payload.get("seed")
+    seed = None
+    if raw_seed not in (None, ""):
+        try:
+            seed = int(raw_seed)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="seed 格式不正确") from None
+        if seed < config.DRAW_SEED_MIN or seed > config.DRAW_SEED_MAX:
+            raise HTTPException(status_code=400, detail="seed 超出允许范围")
+
+    job_id = f"i2i_{uuid.uuid4().hex}"
+    config.COMFY_INPUT_DIR.mkdir(parents=True, exist_ok=True)
+    comfy_source_name = f"{job_id}_source.png"
+    (config.COMFY_INPUT_DIR / comfy_source_name).write_bytes(source_path.read_bytes())
+
+    started = time.time()
+    result = generate_img2img(
+        source_image=comfy_source_name,
+        prompt=prompt,
+        negative_prompt=negative_prompt,
+        model_name=model,
+        loras=loras,
+        seed=seed,
+        steps=steps,
+        cfg=cfg,
+        denoise=denoise,
+        lora_strength_model=lora_strength_model,
+        lora_strength_clip=lora_strength_clip,
+        lora_strengths=_parse_lora_strengths(payload.get("lora_strengths")),
+    )
+    elapsed = round(time.time() - started, 2)
+    return {
+        "job_id": job_id,
+        "source_id": source_id,
+        "source_record_id": source_record_id,
+        "width": width,
+        "height": height,
+        "prompt": prompt,
+        "negative_prompt": negative_prompt,
+        "denoise": denoise,
+        "steps": steps,
+        "cfg": cfg,
+        "elapsed": elapsed,
+        **result,
+    }
 
 
 @router.post("/api/draw/inpaint/sources")

@@ -507,14 +507,15 @@ export function updateGroupCount(id: string, count: number): void {
     Math.max(config.group_count_min, Math.round(count || config.group_count_min)),
     config.max_group_count,
   );
-  const totalAfter = drawStore.groups.reduce(
-    (sum, group) =>
-      sum +
-      (group.id === id
+  const totalAfter = drawStore.groups.reduce((sum, group) => {
+    // 停用的组不会提交，也不应占用总张数额度
+    if (group.enabled === false) return sum;
+    const nextCount =
+      group.id === id
         ? clamped
-        : Math.min(Math.max(config.group_count_min, group.count), config.max_group_count)),
-    0,
-  );
+        : Math.min(Math.max(config.group_count_min, group.count), config.max_group_count);
+    return sum + nextCount;
+  }, 0);
   if (totalAfter > config.max_total_count) {
     message.warning(`总张数最多 ${config.max_total_count} 张，请先减少其他组张数`);
     return;

@@ -9,6 +9,7 @@ import config
 import content_filter
 import database
 import expression_presets
+import pose_prompts
 import prompt_agent
 import preset_composer
 import preset_registry
@@ -41,6 +42,16 @@ ROLE_PROMPTS = {
 CHARACTER_BLOCKS = (
     "appearance",
     "clothing",
+    "body_modifications",
+    "pose_or_action",
+    "expression",
+    "state",
+)
+# 装配顺序与 schema 顺序分开：服装块先于外观块，避免角色身份预设把服装描述压掉
+# （2026-11-17 同 seed 对照：服装前置 + 角色词后置可同时保住两者）。
+CHARACTER_RENDER_ORDER = (
+    "clothing",
+    "appearance",
     "body_modifications",
     "pose_or_action",
     "expression",
@@ -590,6 +601,9 @@ def resolve_document(
         pose, _ = _catalog_item("pose", pose_id)
         if not pose:
             raise PromptDocumentError(f"不存在的体位 ID：{pose_id}")
+        people_tag = pose_prompts.pose_people_prompt(pose)
+        if people_tag:
+            pose_fragments.append(people_tag)
         pose_fragment = _preset_text(pose)
         if pose_fragment:
             pose_fragments.append(pose_fragment)
@@ -642,7 +656,7 @@ def resolve_document(
     for character in characters:
         selected_ids: list[str] = []
         parts: list[str] = []
-        for kind in CHARACTER_BLOCKS:
+        for kind in CHARACTER_RENDER_ORDER:
             block = character[kind]
             if block.get("enabled", True):
                 tags, ids, block_rating = _block_tags(

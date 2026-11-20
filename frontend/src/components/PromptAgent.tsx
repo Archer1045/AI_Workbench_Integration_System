@@ -1,6 +1,7 @@
 // 提示词 Agent 工作区：图片反推 + 自然语言生成 + 智能拆分
-import { Button, Checkbox, Input, InputNumber, message, Modal, Radio, Segmented, Select, Space, Tag, Tooltip } from 'antd';
+import { Button, Checkbox, Input, InputNumber, message, Modal, Radio, Segmented, Select, Space, Switch, Tag, Tooltip } from 'antd';
 import PromptChatPanel from './PromptChatPanel';
+import PromptPreviewPane from './PromptPreviewPane';
 import { useEffect, useState } from 'react';
 import {
   api,
@@ -10,11 +11,21 @@ import {
   type PresetCompositionResult,
   type PresetScope,
   type PromptGroup,
+  type PromptCaptionDetails,
   type PromptValidation,
   type PromptValidationIssue,
   type ScenePreset,
 } from '../api';
-import { promptStore, fromImage, fromText, sendToDraw, setReverseOptions } from '../stores/prompt';
+import {
+  promptStore,
+  fromImage,
+  fromText,
+  sendToDraw,
+  setReverseOptions,
+  regenerateFromCaption,
+  setReversedStructuredEnabled,
+} from '../stores/prompt';
+import { SLOT_TAG_ORDER, type SlotTagKey } from '../stores/promptDocumentMap';
 import { settingsStore } from '../stores/settings';
 import { CLOTHING_SCOPE_OPTIONS, formatClothingInsert, type ClothingScope } from '../clothingPresets';
 import {
@@ -51,7 +62,50 @@ const CATEGORY_META = [
 
 type SplitGroups = Record<string, string[]>;
 
+// 分槽标签的中文名，仅用于界面展示
+const SLOT_LABELS: Record<SlotTagKey, string> = {
+  quality: '质量',
+  appearance: '外观',
+  clothing: '服装',
+  pose_or_action: '动作',
+  expression: '表情',
+  scene: '场景',
+  lighting: '光影',
+  style: '风格',
+  camera: '镜头',
+  negative: '负面',
+};
+
 type PosePreset = PoseCatalogItem;
+
+// 结构化详情的槽位，顺序与后端 _VLM_DETAIL_SLOTS 一致
+const DETAIL_SLOT_KEYS = [
+  'appearance',
+  'clothing',
+  'pose_or_action',
+  'expression',
+  'scene',
+  'lighting',
+  'style',
+  'camera',
+  'negative',
+  'palette',
+] as const;
+
+type DetailSlotKey = (typeof DETAIL_SLOT_KEYS)[number];
+
+const DETAIL_SLOT_LABELS: Record<DetailSlotKey, string> = {
+  appearance: '外观',
+  clothing: '服装',
+  pose_or_action: '动作',
+  expression: '表情',
+  scene: '场景',
+  lighting: '光影',
+  style: '风格',
+  camera: '镜头',
+  negative: '负面',
+  palette: '主色',
+};
 
 interface PromptProfileOption {
   id: string;
@@ -78,6 +132,31 @@ function todayLabel(): string {
 
 export default function PromptAgent() {
   const [chatMode, setChatMode] = useState(true);
+  // 文本环节模型来源：本地 Ollama 或 DeepSeek（看图始终用本地 VLM）。
+  const [cloud, setCloud] = useState({
+    enabled: false,
+    configured: false,
+    base_url: '',
+    model: '',
+    local_model: '',
+  });
+
+  useEffect(() => {
+    void api
+      .get('/llm/cloud')
+      .then((resp) => setCloud(resp.data))
+      .catch(() => {});
+  }, []);
+
+  const toggleCloud = async (checked: boolean) => {
+    try {
+      const { data } = await api.post('/llm/cloud', { enabled: checked });
+      setCloud(data);
+      message.success(checked ? '文本环节已切到 DeepSeek' : '已切回本地模型');
+    } catch (error) {
+      message.error(`切换失败：${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
   const { restrictionEnabled } = settingsStore;
   // 注意：resso store 的每次属性读取都会注册一次 hook，必须在组件顶部无条件读取，
   // 否则条件读取会导致 "Rendered fewer hooks than expected" 崩溃（2026-10-11 事故）。
@@ -91,7 +170,40 @@ export default function PromptAgent() {
     autoDraw,
     reverseMode,
     reverseThreshold,
+    reversedStructured,
   } = promptStore;
+
+  // 删掉一个分槽标签：只改本地结果，重新发送时按新标签映射
+  function removeSlotTag(slot: SlotTagKey, index: number): void {
+    const current = promptStore.result;
+    if (!current?.slot_tags) return;
+    const list = [...(current.slot_tags[slot] || [])];
+    list.splice(index, 1);
+    promptStore.result = {
+      ...current,
+      slot_tags: { ...current.slot_tags, [slot]: list },
+    };
+  }
+
+  const [detailsDraft, setDetailsDraft] = useState<Record<string, string[]> | null>(null);
+  const [garmentDraft, setGarmentDraft] = useState<string | null>(null);
+  // 重新识别图片后清空详情草稿，避免旧描述覆盖新结果
+  useEffect(() => {
+    setDetailsDraft(null);
+    setGarmentDraft(null);
+  }, [result?.description]);
+  const detailsSource: Record<string, string[]> =
+    detailsDraft ?? ((result?.details as Record<string, string[]> | undefined) ?? {});
+  const garmentSource = garmentDraft ?? result?.details?.garment_type ?? '';
+  function updateDetailSlot(slot: DetailSlotKey, text: string): void {
+    const base = detailsDraft ?? ((result?.details as Record<string, string[]> | undefined) ?? {});
+    const items = text
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean);
+    setDetailsDraft({ ...base, [slot]: items });
+  }
+
   const [splitText, setSplitText] = useState('');
   const [splitResult, setSplitResult] = useState<SplitGroups | null>(null);
   const [splitLoading, setSplitLoading] = useState(false);
@@ -530,10 +642,25 @@ export default function PromptAgent() {
         {chatMode ? (
           <span className="prompt-mode-hint">说角色名或描述，Agent 会查库拼提示词</span>
         ) : null}
+        <span className="prompt-llm-switch">
+          <Tooltip
+            title={
+              cloud.configured
+                ? '开启后文本环节改走 DeepSeek，看图仍用本地 VLM'
+                : '未检测到 DEEPSEEK_API_KEY，设置后重启后端才能开启'
+            }
+          >
+            <Switch size="small" checked={cloud.enabled} disabled={!cloud.configured} onChange={(checked) => void toggleCloud(checked)} />
+          </Tooltip>
+          <span>{cloud.enabled ? `DeepSeek ${cloud.model || ''}` : `本地 ${cloud.local_model || ''}`}</span>
+        </span>
       </div>
 
       {chatMode ? (
-        <PromptChatPanel />
+        <div className="prompt-chat-split">
+          <PromptChatPanel />
+          <PromptPreviewPane />
+        </div>
       ) : (
         <>
           <Radio.Group
@@ -621,8 +748,95 @@ export default function PromptAgent() {
           <div className="result panel-box">
             <div className="status">{status}</div>
             {result?.description ? <div className="result-block">原始描述：{result.description}</div> : null}
+          {result?.config ? (
+            <div className="prompt-result-meta">
+              {result.config.mode || 'vlm'} · 阈值 {result.config.threshold ?? '-'} ·{' '}
+              {result.config.model_label || '未知模型'}
+              {result.config.cached
+                ? ' · 缓存回放'
+                : ` · ${result.config.elapsed_seconds ?? '-'}s`}
+            </div>
+          ) : null}
             {result?.prompt ? <div className="result-block">英文提示词：{result.prompt}</div> : null}
             {result?.prompt_translation ? <div className="result-block">中文翻译：{result.prompt_translation}</div> : null}
+            {result?.slot_tags ? (
+              <div className="result-block">
+                <div className="setting-label">分槽标签（可删除误判项）</div>
+                {SLOT_TAG_ORDER.filter((slot) => (result.slot_tags?.[slot] || []).length > 0).map((slot) => (
+                  <div key={slot} style={{ marginTop: 4 }}>
+                    <span style={{ color: '#6b7280', fontSize: 12 }}>{SLOT_LABELS[slot]}：</span>
+                    {(result.slot_tags?.[slot] || []).map((item, index) => (
+                      <Tooltip key={`${slot}-${index}`} title={item.evidence || item.source}>
+                        <Tag closable onClose={() => removeSlotTag(slot, index)} style={{ marginBottom: 4 }}>
+                          {item.tag}
+                        </Tag>
+                      </Tooltip>
+                    ))}
+                  </div>
+                ))}
+                <Space style={{ marginTop: 6 }} wrap>
+                  <Button
+                    size="small"
+                    disabled={!result?.details}
+                    onClick={() => void regenerateFromCaption(result.details || {})}
+                  >
+                    用当前详情重新生成标签
+                  </Button>
+                </Space>
+              </div>
+            ) : null}
+            {result?.details ? (
+              <div className="result-block">
+                <div className="setting-label">结构化详情（每行一项，改完重新生成标签）</div>
+                <div style={{ marginTop: 6 }}>
+                  <span style={{ color: '#6b7280', fontSize: 12 }}>服装类型：</span>
+                  <Input
+                    value={garmentSource}
+                    onChange={(e) => setGarmentDraft(e.target.value)}
+                    placeholder="bodysuit / dress / skirt / bikini / shirt / jacket / uniform / lingerie"
+                    style={{ fontSize: 12 }}
+                  />
+                </div>
+                {DETAIL_SLOT_KEYS.map((slot) => (
+                  <div key={slot} style={{ marginTop: 6 }}>
+                    <span style={{ color: '#6b7280', fontSize: 12 }}>{DETAIL_SLOT_LABELS[slot]}：</span>
+                    <Input.TextArea
+                      value={(detailsSource[slot] || []).join('\n')}
+                      onChange={(e) => updateDetailSlot(slot, e.target.value)}
+                      autoSize={{ minRows: 1, maxRows: 4 }}
+                      style={{ fontSize: 12 }}
+                    />
+                  </div>
+                ))}
+                <Space style={{ marginTop: 6 }} wrap>
+                  <Button
+                    size="small"
+                    onClick={async () => {
+                      const ok = await regenerateFromCaption({
+                        ...detailsSource,
+                        garment_type: garmentSource,
+                      } as PromptCaptionDetails);
+                      if (ok) {
+                        setDetailsDraft(null);
+                        setGarmentDraft(null);
+                      }
+                    }}
+                  >
+                    保存并重新生成标签
+                  </Button>
+                  <Button
+                    size="small"
+                    disabled={!detailsDraft && garmentDraft === null}
+                    onClick={() => {
+                      setDetailsDraft(null);
+                      setGarmentDraft(null);
+                    }}
+                  >
+                    还原
+                  </Button>
+                </Space>
+              </div>
+            ) : null}
             {validationIssues.length > 0 ? (
               <div style={{ marginTop: 8 }}>
                 <div className="setting-label">提示词校验</div>
@@ -819,6 +1033,12 @@ export default function PromptAgent() {
             <Space direction="vertical" style={{ marginTop: 12 }}>
               <Checkbox checked={autoDraw} onChange={(e) => (promptStore.autoDraw = e.target.checked)}>
                 发送到绘画区后自动开始生成
+              </Checkbox>
+              <Checkbox
+                checked={reversedStructured}
+                onChange={(e) => setReversedStructuredEnabled(e.target.checked)}
+              >
+                分槽标签映射成结构化文档
               </Checkbox>
               <Button onClick={sendToDraw}>发送到绘画区</Button>
               <Button onClick={() => setScenePresetsOpen(true)}>场景预设</Button>

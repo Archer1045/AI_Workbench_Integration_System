@@ -124,6 +124,10 @@ export default defineConfig(({ command }) => ({
     host: '127.0.0.1',
     port: FRONTEND_PORT,
     strictPort: true,
+    watch: {
+      // Windows 上编辑器工具写临时目录时 chokidar 会抛 EBUSY 并终止进程，这里直接忽略目录本身。
+      ignored: ['**/*.tmpdir', '**/*.tmpdir/**', '**/*.tmp', '**/.!*'],
+    },
     proxy: {
       '/api': 'http://127.0.0.1:8500',
     },

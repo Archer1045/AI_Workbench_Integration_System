@@ -48,7 +48,9 @@ def test_merge_wd14_tags_puts_wd14_first_and_dedupes() -> None:
         {"prompt": "1girl, solo, looking at viewer"},
         {"tags": ["1girl", "long hair", "bronya zaychik"]},
     )
-    assert merged == "1girl, long hair, bronya zaychik, solo, looking at viewer"
+    # 合并后仍按「人数/评级 -> 动作 -> 其他」重排：looking at viewer 属动作词会提前，
+    # WD14 的 long hair / bronya zaychik 去重后保留在动作词之后。
+    assert merged == "1girl, solo, looking at viewer, long hair, bronya zaychik"
 
 
 def test_image_to_prompt_rejects_unknown_mode() -> None:

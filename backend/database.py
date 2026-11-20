@@ -1375,6 +1375,12 @@ def run_migrations() -> None:
 def init_db() -> None:
     with get_connection() as conn:
         conn.executescript(_SCHEMA)
+        # 反推缓存：同一张图 + 同一模式命中时直接回放上次结果，避免重复调 LLM。
+        prompt_columns = _table_columns(conn, "prompt_agent_records")
+        if "image_hash" not in prompt_columns:
+            conn.execute("ALTER TABLE prompt_agent_records ADD COLUMN image_hash TEXT")
+        if "result_json" not in prompt_columns:
+            conn.execute("ALTER TABLE prompt_agent_records ADD COLUMN result_json TEXT")
     run_migrations()
 
 
@@ -1538,14 +1544,16 @@ def insert_prompt_record(
     started_at: str,
     finished_at: str,
     duration_seconds: float,
+    image_hash: str | None = None,
+    result_json: str | None = None,
 ) -> int:
     with get_connection() as conn:
         cursor = conn.execute(
             """
             INSERT INTO prompt_agent_records (
                 started_at, finished_at, duration_seconds, mode, user_input, image_path,
-                description, prompt_result, model, status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                description, prompt_result, model, status, image_hash, result_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 started_at,
@@ -1558,9 +1566,33 @@ def insert_prompt_record(
                 prompt_result,
                 model,
                 status,
+                image_hash,
+                result_json,
             ),
         )
         return int(cursor.lastrowid)
+
+
+def find_prompt_cache(image_hash: str, mode: str) -> dict | None:
+    """按原图 sha256 + 请求模式找最近一次成功结果，用于跳过重复的 LLM 调用。"""
+    with get_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT result_json FROM prompt_agent_records
+            WHERE image_hash = ? AND status = 'success'
+              AND result_json IS NOT NULL AND result_json != ''
+            ORDER BY id DESC LIMIT 10
+            """,
+            (image_hash,),
+        ).fetchall()
+    for row in rows:
+        try:
+            data = json.loads(row["result_json"])
+        except (TypeError, ValueError):
+            continue
+        if str(data.get("requested_mode") or "") == mode:
+            return data
+    return None
 
 
 def _date_clause(kind: str, date_from: str | None, date_to: str | None) -> tuple[str, list]:
