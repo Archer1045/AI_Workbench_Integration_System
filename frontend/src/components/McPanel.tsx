@@ -4,6 +4,7 @@ import { SendOutlined } from '@ant-design/icons';
 import { api } from '../api';
 import McTimeline from './McTimeline';
 import MermaidDiagram from './MermaidDiagram';
+import PlanFlow, { type PlanData } from './PlanFlow';
 
 type RecipeRow = (string | null)[];
 
@@ -18,7 +19,7 @@ type Recipe = {
 type Message = {
   role: 'user' | 'assistant';
   content: string;
-  kind?: 'text' | 'entity' | 'recipe' | 'diff' | 'clarify';
+  kind?: 'text' | 'entity' | 'recipe' | 'diff' | 'clarify' | 'plan';
   entity?: {
     id: string;
     name_zh: string | null;
@@ -32,6 +33,7 @@ type Message = {
   materialIcons?: Record<string, string>;
   diff?: { from: string; to: string; count: number; items: any[] };
   diagram?: string;
+  plan?: PlanData;
   candidates?: {
     id: string;
     name_zh: string | null;
@@ -168,11 +170,15 @@ export default function McPanel() {
                     ? 'diff'
                     : evt.recipes?.length
                       ? 'recipe'
-                      : 'text',
+                      : evt.diagram
+                        ? 'plan'
+                        : 'text',
                 entity,
                 recipes: evt.recipes || [],
                 materialIcons: evt.material_icons || {},
                 candidates: evt.candidates || [],
+                diagram: evt.diagram || undefined,
+                plan: evt.plan || undefined,
                 diff: evt.diff
                   ? { from: evt.diff.from, to: evt.diff.to, count: evt.diff.total, items: evt.diff.items }
                   : undefined,
@@ -223,6 +229,7 @@ export default function McPanel() {
           content: d.text || '已生成规划图。',
           kind: 'text',
           diagram: d.diagram || undefined,
+          plan: d.plan || undefined,
         },
       ]);
     } catch (err) {
@@ -393,7 +400,11 @@ export default function McPanel() {
                 </div>
               ) : null}
 
-              {item.diagram ? <MermaidDiagram code={item.diagram} /> : null}
+              {item.plan && item.plan.nodes?.length ? (
+                <PlanFlow plan={item.plan} />
+              ) : item.diagram ? (
+                <MermaidDiagram code={item.diagram} />
+              ) : null}
 
               {item.diff ? (
                 <div className="mc-diff">

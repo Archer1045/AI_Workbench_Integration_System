@@ -1,6 +1,7 @@
 """Built-in expression presets for the AI drawing prompt library."""
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = 1
@@ -24,6 +25,24 @@ FACE_DETAIL_MARKERS = (
     "quivering lips",
     "pouting",
 )
+
+
+# 表情示意图目录（由 tools/gen_expression_images.py 生成）
+IMAGE_DIR = (
+    Path(__file__).resolve().parent.parent.parent
+    / "记录"
+    / "AI绘画表情预设库_2026-10-23"
+    / "images"
+)
+IMAGE_URL_PREFIX = "/api/prompt-agent/expression-images"
+
+
+def _image_url(preset_id: str, size: str) -> str | None:
+    """图片已生成时返回访问地址，否则返回 None（前端显示占位）。"""
+    filename = f"expression_{preset_id}_{size}.png"
+    if (IMAGE_DIR / filename).exists():
+        return f"{IMAGE_URL_PREFIX}/{filename}"
+    return None
 
 
 def _expression_parts(tags: tuple[str, ...]) -> tuple[list[str], list[str], list[str]]:
@@ -68,6 +87,8 @@ def _preset(
         "nsfw": False,
         "source": "builtin",
         "aliases": list(aliases),
+        "thumbnail": _image_url(preset_id, "thumb"),
+        "image": _image_url(preset_id, "full"),
     }
 
 

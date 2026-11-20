@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -20,11 +21,14 @@ DATA_DIR = Path(r"D:\AI\mc-data")
 DB_PATH = DATA_DIR / "mc_assistant.sqlite"
 
 VERSIONS = ["1.7.10", "1.11", "1.13", "1.16", "1.20", "1.21"]
+# 这些版本的流程和现代版差别大（钻石 Y=11、没有下界合金、没有深板岩）
+OLD_VERSIONS = ("1.7.10", "1.11", "1.13")
 
 # 意图关键词
 RECIPE_WORDS = ("怎么合成", "怎么制作", "怎么做", "配方", "合成表", "需要什么材料", "用什么做")
 DIFF_WORDS = ("新增", "加了什么", "加了哪些", "多了什么", "区别", "差异", "对比", "变化")
 GUIDE_WORDS = ("怎么获得", "怎么得到", "在哪找", "哪里挖", "怎么挖", "有什么用", "干什么用")
+PLAN_WORDS = ("攻略", "发育路线", "发育", "开荒", "怎么玩", "从零开始", "生存指南", "速通", "打法", "怎么过", "路线")
 
 _STRIP_PATTERNS = [
     (re.compile(r"\{\{[^{}]*\}\}"), ""),
@@ -166,6 +170,10 @@ def classify_intent(q: str, entities: list[dict]) -> str:
         if not full_hit:
             return "clarify"
 
+    # 攻略/路线类：优先于配方与版本判断
+    if any(w in q for w in PLAN_WORDS):
+        return "plan"
+
     if any(w in q for w in DIFF_WORDS) and has_version:
         return "version_diff"
     if any(w in q for w in RECIPE_WORDS) and entity:
@@ -177,6 +185,97 @@ def classify_intent(q: str, entities: list[dict]) -> str:
     if any(w in q for w in DIFF_WORDS):
         return "version_diff"
     return "wiki"
+
+
+# ── 意图识别：规则兜底后交给 LLM，结果缓存并记日志 ──────────────
+
+_INTENT_CACHE: dict[str, str] = {}
+_INTENT_CACHE_MAX = 512
+_INTENT_LOG = DATA_DIR / "intent_log.jsonl"
+
+INTENT_LABELS = {
+    "recipe": "问某个物品或方块怎么合成、需要什么材料",
+    "version_diff": "比较版本差异，或者某个版本新增了什么",
+    "guide": "问在哪里找、怎么获得、用什么挖、有什么用途",
+    "entity": "问某个物品或生物是什么、属性、介绍",
+    "plan": "要一条完整的发展路线或攻略，比如生存攻略、从零开荒",
+    "wiki": "其他游戏知识，比如机制、原理、设定、技巧",
+}
+
+INTENT_PROMPT = (
+    "你是意图分类器。根据用户问题，从下面的标签里选一个，只输出 JSON。\n"
+    + "\n".join(f"- {k}: {v}" for k, v in INTENT_LABELS.items())
+    + '\n\n输出格式：{"intent": "<标签>", "confidence": <0 到 1 的小数>}'
+)
+
+
+def _classify_with_llm(q: str, entities: list[dict]) -> tuple[str | None, float]:
+    """规则落到 wiki 兜底时，让 LLM 再判一次。返回 (意图, 置信度)。
+
+    本地模型不可用时直接返回 (None, 0)，调用方保留规则结果。
+    """
+    key = q.strip()
+    cached = _INTENT_CACHE.get(key)
+    if cached:
+        return cached, 1.0
+
+    if not llm.is_available():
+        return None, 0.0
+
+    try:
+        hint = ""
+        if entities:
+            names = "、".join(e["name_zh"] or e["id"] for e in entities[:3])
+            hint = f"\n（已识别到实体：{names}）"
+        raw = llm.chat(
+            [
+                {"role": "system", "content": INTENT_PROMPT},
+                {"role": "user", "content": q + hint},
+            ],
+            temperature=0.0,
+            max_tokens=80,
+            timeout=25,
+            think=False,
+        )
+        m = re.search(r"\{[^{}]*\}", raw or "")
+        if not m:
+            return None, 0.0
+        obj = json.loads(m.group(0))
+        intent = str(obj.get("intent", "")).strip()
+        if intent not in INTENT_LABELS:
+            return None, 0.0
+        conf = float(obj.get("confidence", 0))
+        conf = max(0.0, min(1.0, conf))
+        if len(_INTENT_CACHE) >= _INTENT_CACHE_MAX:
+            _INTENT_CACHE.clear()
+        _INTENT_CACHE[key] = intent
+        return intent, conf
+    except Exception as exc:
+        print(f"[mc_chat] 意图分类 LLM 失败: {str(exc)[:120]}")
+        return None, 0.0
+
+
+def _log_intent(q: str, intent: str, source: str, confidence: float = 1.0) -> None:
+    """记录每次意图判断，便于复盘（追加到 jsonl，不影响主库）。"""
+    try:
+        record = {
+            "ts": datetime.now().isoformat(timespec="seconds"),
+            "q": q,
+            "intent": intent,
+            "source": source,
+            "confidence": round(confidence, 2),
+        }
+        with open(_INTENT_LOG, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def _wiki_keywords(q: str, limit: int = 8) -> str:
+    """把整句切成 FTS 关键词，避免整句 LIKE 检索不到。"""
+    words = [w.strip() for w in jieba.lcut(q) if w.strip()]
+    words = [w for w in words if len(w) >= 2]
+    return " ".join(words[:limit])
 
 
 def _get_recipes(con: sqlite3.Connection, entity_id: str) -> list[dict]:
@@ -240,6 +339,44 @@ def _search_wiki(con: sqlite3.Connection, q: str, limit: int = 3) -> list[dict]:
     return [
         {"title": r["title"], "text": _strip_wiki(r["content"], 1000)} for r in rows
     ]
+
+
+def _legacy_page(
+    con: sqlite3.Connection,
+    ver: str | None,
+    entity: dict | None = None,
+    q: str = "",
+) -> dict | None:
+    """旧版本专属条目：标题以版本号开头、且包含实体名或问题关键词。
+
+    例如问「1.7.10 钻石在哪挖」，优先返回「1.7.10 钻石分布与挖法」，
+    而不是现代版的「钻石矿石」页面；实体没匹配上时用问句关键词兜底。
+    """
+    if not ver:
+        return None
+    cands: list[str] = []
+    if entity:
+        cands += [entity.get("name_zh"), entity.get("name_en")]
+    if q:
+        cands += [w for w in jieba.cut(q) if len(w) >= 2]
+    # 去掉版本号本身和纯数字，否则「1.7.10」会命中所有条目标题
+    cands = [
+        c
+        for c in cands
+        if c and c != ver and not c.replace(".", "").isdigit() and len(c) >= 2
+    ]
+    if not cands:
+        return None
+    rows = con.execute(
+        "select title, content from page where title like ?", (f"{ver} %",)
+    ).fetchall()
+    prefix_len = len(ver) + 1
+    for row in rows:
+        body = row["title"][prefix_len:]
+        for c in cands:
+            if c in body:
+                return {"title": row["title"], "content": row["content"]}
+    return None
 
 
 def _version_diff(con: sqlite3.Connection, frm: str, to: str, limit: int = 30) -> dict:
@@ -348,25 +485,41 @@ def _build_context(intent: str, q: str, con: sqlite3.Connection, entity: dict | 
 
         lines.append(f"物品：{entity['name_zh'] or entity['name_en']}（{entity['id']}）")
         lines.append(f"首次出现版本：{entity['first_version']}")
-        # 取 Wiki 正文
-        page_title = entity["name_zh"] or entity["name_en"]
-        page = con.execute(
-            "select title, content from page where title = ?", (page_title,)
-        ).fetchone()
-        if not page:
-            found = _search_wiki(con, page_title, 1)
-            if found:
-                lines.append(f"Wiki 页面「{found[0]['title']}」内容摘录：")
-                lines.append(found[0]["text"][:800])
-                data["wiki_title"] = found[0]["title"]
+
+        # 旧版本专属条目优先：问句里带了 1.7.10 这类版本号时，
+        # 先找「1.7.10 xxx」页面，避免拿现代版资料回答老版本问题。
+        ver = _extract_version(q)
+        legacy = _legacy_page(con, ver, entity)
+        if legacy:
+            text = _strip_wiki(legacy["content"], 1200)
+            lines.append(f"版本专属条目「{legacy['title']}」内容：")
+            lines.append(text[:1000])
+            data["wiki_title"] = legacy["title"]
+            data["legacy"] = True
         else:
-            text = _strip_wiki(page["content"], 1000)
-            lines.append(f"Wiki 页面「{page['title']}」内容摘录：")
-            lines.append(text[:800])
-            data["wiki_title"] = page["title"]
+            # 取 Wiki 正文
+            page_title = entity["name_zh"] or entity["name_en"]
+            page = con.execute(
+                "select title, content from page where title = ?", (page_title,)
+            ).fetchone()
+            if not page:
+                found = _search_wiki(con, page_title, 1)
+                if found:
+                    lines.append(f"Wiki 页面「{found[0]['title']}」内容摘录：")
+                    lines.append(found[0]["text"][:800])
+                    data["wiki_title"] = found[0]["title"]
+            else:
+                text = _strip_wiki(page["content"], 1000)
+                lines.append(f"Wiki 页面「{page['title']}」内容摘录：")
+                lines.append(text[:800])
+                data["wiki_title"] = page["title"]
 
     else:
-        found = _search_wiki(con, q, 3)
+        # 整句 LIKE 基本搜不到，先用 jieba 关键词；仍为空再退回整句
+        kw = _wiki_keywords(q)
+        found = _search_wiki(con, kw, 3) if kw else []
+        if not found:
+            found = _search_wiki(con, q, 3)
         data["wiki_results"] = [{"title": x["title"], "snippet": x["text"][:200]} for x in found]
         if found:
             lines.append("Wiki 检索结果：")
@@ -406,7 +559,40 @@ def prepare(q: str) -> tuple[dict, str]:
     try:
         entities = _find_entities(q, con)
         intent = classify_intent(q, entities)
+        source = "rule"
+        confidence = 1.0
+
+        # 规则没命中时会落到 wiki 兜底，这时交给 LLM 再判一次
+        if intent == "wiki":
+            llm_intent, llm_conf = _classify_with_llm(q, entities)
+            if llm_intent and llm_conf >= 0.6:
+                intent = llm_intent
+                source = "llm"
+                confidence = llm_conf
+
+        _log_intent(q, intent, source, confidence)
+
         entity = entities[0] if entities else None
+
+        # 版本专属条目优先：问句带旧版本号时先查「1.7.10 xxx」，
+        # 命中就不走澄清、也不走现代版实体页。
+        ver = _extract_version(q)
+        legacy = _legacy_page(con, ver, entity, q)
+        if legacy:
+            context = (
+                f"版本专属条目「{legacy['title']}」内容：\n"
+                f"{_strip_wiki(legacy['content'], 1200)}"
+            )
+            return (
+                {
+                    "intent": "guide",
+                    "query": q,
+                    "intent_source": source,
+                    "legacy": True,
+                    "wiki_title": legacy["title"],
+                },
+                context,
+            )
 
         # 需要澄清：直接把候选返回，不走 LLM
         if intent == "clarify":
@@ -415,6 +601,7 @@ def prepare(q: str) -> tuple[dict, str]:
                 {
                     "intent": "clarify",
                     "query": q,
+                    "intent_source": source,
                     "text": f"「{q}」在资料里对应多个条目：{names}。你想查哪一个？",
                     "candidates": [
                         {
@@ -432,8 +619,17 @@ def prepare(q: str) -> tuple[dict, str]:
                 "",
             )
 
+        # 攻略/路线类：直接出流程图，不走检索
+        if intent == "plan":
+            plan = build_plan(q)
+            plan["intent"] = "plan"
+            plan["query"] = q
+            plan["intent_source"] = source
+            return plan, ""
+
         context, data = _build_context(intent, q, con, entity)
         data["query"] = q
+        data["intent_source"] = source
         return data, context
     finally:
         try:
@@ -576,6 +772,24 @@ PLAN_TEMPLATES = {
   A12 --> A13[找要塞]
   A13 --> A14[末地传送门]
   A14 --> A15[击败末影龙]""",
+    # 1.7.10 ~ 1.13 的旧版流程：钻石在 Y=11，没有下界合金
+    "生存_旧版": """graph LR
+  A1[出生] --> A2[砍树]
+  A2 --> A3[工作台+木镐]
+  A3 --> A4[挖石头]
+  A4 --> A5[石镐石剑]
+  A5 --> A6[挖铁矿]
+  A6 --> A7[熔炉烧铁]
+  A7 --> A8[铁镐铁甲]
+  A8 --> A9[挖钻石 Y=11]
+  A9 --> A10[钻石镐]
+  A10 --> A11[挖黑曜石]
+  A11 --> A12[做打火石]
+  A12 --> A13[进下界]
+  A13 --> A14[打烈焰人]
+  A14 --> A15[找要塞]
+  A15 --> A16[末地门]
+  A16 --> A17[击败末影龙]""",
     "钻石": """graph LR
   A1[准备铁镐] --> A2[挖到 Y=-59]
   A2 --> A3[找钻石矿]
@@ -628,9 +842,59 @@ PLAN_TEMPLATES = {
 }
 
 
+_NODE_RE = re.compile(r"([A-Za-z]+\d*)\[([^\]]+)\]")
+
+
+def _parse_mermaid(src: str) -> dict:
+    """把「graph LR / A1[出生] --> A2[砍树]」解析成前端可直接渲染的节点边。
+
+    只处理模板里用的这种简单链式写法，遇到解析不了的行就跳过，
+    保证旧模板不用改。
+    """
+    labels: dict[str, str] = {}
+    order: list[str] = []
+    edges: list[dict] = []
+    for line in src.splitlines():
+        line = line.strip()
+        if not line or line.startswith("graph"):
+            continue
+        parts = [p.strip() for p in line.split("-->")]
+        ids: list[str] = []
+        ok = True
+        for p in parts:
+            m = _NODE_RE.fullmatch(p)
+            if m:
+                nid, label = m.group(1), m.group(2)
+                if nid not in labels:
+                    order.append(nid)
+                labels[nid] = label
+                ids.append(nid)
+            elif re.fullmatch(r"[A-Za-z]+\d*", p):
+                # 只写 ID 不写标签（如 `A2 --> A3[工作台]`），标签后面再补
+                if p not in labels:
+                    labels[p] = p
+                    order.append(p)
+                ids.append(p)
+            else:
+                ok = False
+                break
+        if ok:
+            for a, b in zip(ids, ids[1:]):
+                edges.append({"source": a, "target": b})
+    nodes = [{"id": nid, "label": labels[nid]} for nid in order]
+    return {"nodes": nodes, "edges": edges}
+
+
 def _pick_template(goal: str) -> str | None:
+    ver = _extract_version(goal)
     for key, tpl in PLAN_TEMPLATES.items():
+        if key.endswith("_旧版"):
+            continue
         if key in goal:
+            if ver in OLD_VERSIONS:
+                old = PLAN_TEMPLATES.get(f"{key}_旧版")
+                if old:
+                    return old
             return tpl
     return None
 
@@ -648,6 +912,7 @@ def build_plan(goal: str) -> dict:
         return {
             "goal": goal,
             "diagram": tpl,
+            "plan": _parse_mermaid(tpl),
             "source": "template",
             "text": f"已为「{goal}」生成规划图。",
         }
@@ -669,6 +934,7 @@ def build_plan(goal: str) -> dict:
                 return {
                     "goal": goal,
                     "diagram": raw,
+                    "plan": _parse_mermaid(raw),
                     "source": "llm",
                     "text": f"已为「{goal}」生成规划图。",
                 }
@@ -678,6 +944,7 @@ def build_plan(goal: str) -> dict:
     return {
         "goal": goal,
         "diagram": "",
+        "plan": {"nodes": [], "edges": []},
         "source": "none",
         "text": (
             f"暂时无法为「{goal}」生成规划图。"

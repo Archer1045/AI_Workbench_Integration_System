@@ -164,6 +164,14 @@ export default function ExpressionPresetsModal({
           <div className="expression-presets-grid">
             {filteredItems.map((preset) => (
               <article className="expression-preset-card" key={preset.id}>
+                {preset.thumbnail ? (
+                  <img
+                    className="expression-preset-thumb"
+                    src={preset.thumbnail}
+                    alt={preset.label}
+                    loading="lazy"
+                  />
+                ) : null}
                 <div className="expression-preset-card-heading">
                   <div>
                     <strong>{preset.label}</strong>

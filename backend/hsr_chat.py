@@ -172,9 +172,8 @@ AEONS_AND_NPCS = {
 
 
 # 即将实装的星神（实装后从 AEONS_AND_NPCS 移除，补进角色数据）
-UPCOMING_CHARACTERS = {
-    "阿哈": ("欢愉星神", "2026-11-11"),
-}
+# 2026-11-13：阿哈已实装并入库（id 1511），清空此表。
+UPCOMING_CHARACTERS = {}
 
 
 def _aeon_hint(q: str) -> str:

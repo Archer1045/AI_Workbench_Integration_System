@@ -369,6 +369,14 @@ def mc_chat_stream(request: ChatRequest):
         meta = {k: v for k, v in data.items() if not k.startswith("_") and k != "text"}
         yield _mc_sse({"type": "meta", **meta})
 
+        # 配方类：直接用模板文本，稳定且秒回，不消耗 LLM
+        if data.get("intent") == "recipe" and data.get("recipes"):
+            rendered = mc_chat._recipe_text(data)
+            if rendered:
+                yield _mc_sse({"type": "delta", "content": rendered})
+                yield _mc_sse({"type": "done"})
+                return
+
         # clarify 或没有上下文：直接把 data 里的 text 发出去
         if data.get("intent") == "clarify" or not context:
             yield _mc_sse(
@@ -387,7 +395,7 @@ def mc_chat_stream(request: ChatRequest):
         try:
             messages = mc_chat.build_messages(q, context)
             for kind, chunk in llm.stream_chat(
-                messages, temperature=0.3, max_tokens=400, timeout=180
+                messages, temperature=0.3, max_tokens=400, timeout=180, think=False
             ):
                 if kind == "answer" and chunk:
                     yield _mc_sse({"type": "delta", "content": chunk})
