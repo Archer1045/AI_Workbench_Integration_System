@@ -27,6 +27,7 @@ RESOURCE_DEFINITIONS = {
 TASK_RESOURCE_POLICIES = {
     "draw": (("gpu", "exclusive"), ("comfyui", "exclusive")),
     "train": (("gpu", "exclusive"), ("dataset", "exclusive")),
+    "blender_render": (("gpu", "exclusive"),),
     "caption": (
         ("gpu", "exclusive"),
         ("dataset", "exclusive"),
