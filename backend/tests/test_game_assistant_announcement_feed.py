@@ -1,6 +1,6 @@
-"""官方公告 → 候选日程（announcement_feed）的回归测试。
+"""官方公告 → 日程（announcement_feed）的回归测试。
 
-不联网：列表 / 正文抓取都从参数注入。硬要求：只落 candidate、confirmed 不动、幂等、抽不到时间就不猜。
+不联网：列表 / 正文抓取都从参数注入。硬要求：解析到开始时间即自动确认、以官网时间为准、幂等、抽不到时间就不猜。
 """
 from __future__ import annotations
 
@@ -85,37 +85,40 @@ def _fake_detail(news_id: int) -> dict:
     return {"id": news_id, "title": ASSASSIN_TITLE, "body": ASSASSIN_BODY}
 
 
-def test_refresh_adds_candidates_only_and_is_idempotent(tmp_path, monkeypatch) -> None:
+def test_refresh_adds_confirmed_entries_and_is_idempotent(tmp_path, monkeypatch) -> None:
+    """解析到开始时间就自动落 confirmed（官网是最终参照）；同一份公告重复拉不写重复条目。"""
     _env(tmp_path, monkeypatch)
 
     first = announcement_feed.refresh_schedule(
         list_fetcher=_fake_list, detail_fetcher=_fake_detail, now=datetime(2026, 10, 15, 16, 0, tzinfo=TZ)
     )
     assert [item["event_id"] for item in first["added"]] == ["official-18453"]
+    assert first["added"][0]["confirmed"] is True
     assert first["errors"] == []
 
     items = schedule.load_schedule()
     assert [item.event_id for item in items] == ["official-18453"], "卡池与维护公告不进日程"
-    assert items[0].status == schedule.STATUS_CANDIDATE, "采集只能落候选"
+    assert items[0].status == schedule.STATUS_CONFIRMED, "解析到开始时间即自动确认"
     assert "18453" in items[0].source_title and items[0].source_url.endswith("18453")
 
     second = announcement_feed.refresh_schedule(
         list_fetcher=_fake_list, detail_fetcher=_fake_detail, now=datetime(2026, 10, 15, 17, 0, tzinfo=TZ)
     )
-    assert second["added"] == [] and len(second["updated"]) == 1, "重复拉不写重复条目"
+    assert second["added"] == [] and second["updated"] == [], "重复拉不写重复条目"
+    assert [item["why"] for item in second["skipped"]] == ["已确认且官网时间未变"]
     assert len(schedule.load_schedule()) == 1
 
 
-def test_refresh_never_downgrades_a_confirmed_entry(tmp_path, monkeypatch) -> None:
-    """人已经核对过并标了确认的条目，采集不许把它退回候选（用回归测试钉死）。"""
+def test_refresh_follows_official_window_for_confirmed_entry(tmp_path, monkeypatch) -> None:
+    """已确认条目以官网为准：官网时间变了就跟随更新，但始终不退回候选。"""
     _env(tmp_path, monkeypatch)
     schedule.upsert_event(
         {
             "event_id": "official-18453",
             "title": "「冠位戴冠战：Assassin」开幕（常驻）",
             "server": "CN",
-            "starts_at": "2026-10-15T19:00:00+08:00",
-            "ends_at": "2026-10-22T13:59:00+08:00",
+            "starts_at": "2026-10-14T19:00:00+08:00",
+            "ends_at": "2026-10-21T13:59:00+08:00",
             "source_title": "国服官方公告 18453",
         },
         confirm=True,
@@ -126,10 +129,11 @@ def test_refresh_never_downgrades_a_confirmed_entry(tmp_path, monkeypatch) -> No
     )
 
     assert summary["added"] == [] and summary["updated"] == []
-    assert [item["why"] for item in summary["skipped"]] == ["已确认，不动"]
+    assert len(summary["changed"]) == 1, "官网时间与本地不同就跟随官网"
     kept = schedule.load_schedule()[0]
-    assert kept.status == schedule.STATUS_CONFIRMED
-    assert kept.title == "「冠位戴冠战：Assassin」开幕（常驻）", "确认过的内容也不许被覆盖"
+    assert kept.status == schedule.STATUS_CONFIRMED, "跟随更新也不许降级为候选"
+    assert kept.starts_at.isoformat() == "2026-10-15T00:00:00+08:00"
+    assert kept.title == "冠位戴冠战：Assassin", "以官网标题为准"
 
 
 def test_refresh_skips_announcements_that_already_ended(tmp_path, monkeypatch) -> None:

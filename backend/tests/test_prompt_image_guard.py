@@ -354,7 +354,8 @@ def test_image_prompt_uses_independent_action_audit_when_primary_facts_are_gener
     assert result["analysis"]["verified_actions"] == ["handjob"]
 
 
-def test_image_prompt_rejects_explicit_result_without_verifiable_action(monkeypatch):
+def test_image_prompt_degrades_when_explicit_action_lacks_evidence(monkeypatch):
+    """明确性行为关键词命中、但动作复核失败：丢掉动作标签、评级降一档继续生成，不编造动作。"""
     payload = _payload(
         description="昏暗卧室中三名角色发生性行为，但未描述具体动作。",
         actions=["亲密互动"],
@@ -365,8 +366,11 @@ def test_image_prompt_rejects_explicit_result_without_verifiable_action(monkeypa
     calls = _mock_vlm(monkeypatch, [payload], action_audit=audit)
     monkeypatch.setattr(prompt_agent, "_to_english_tags", lambda tags: tags)
 
-    with pytest.raises(ValueError, match="缺少独立动作证据"):
-        prompt_agent.image_to_prompt(b"fake-image")
+    result = prompt_agent.image_to_prompt(b"fake-image")
+
+    assert result["analysis"]["verified_actions"] == [], "复核失败不许编造动作"
+    assert result["analysis"]["rating"] == "suggestive", "评级降一档，不再标 r18"
+    assert "handjob" not in result["prompt"]
     assert len(calls) == 3
 
 
