@@ -64,7 +64,7 @@ def _character_presets() -> list[dict[str, Any]]:
     for preset in database.list_character_appearance_presets():
         tags: list[str] = []
         seen: set[str] = set()
-        for field in ("appearance_tags", "clothing_tags", "expression_tags"):
+        for field in ("identity_tags", "appearance_tags", "clothing_tags", "expression_tags"):
             for tag in preset.get(field) or []:
                 normalized = str(tag).strip()
                 key = normalized.casefold()

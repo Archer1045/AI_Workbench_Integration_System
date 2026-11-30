@@ -47,7 +47,8 @@ _SCOPE_ALIASES = {
     "the second boy": "boyB",
 }
 _BODY_SEPARATION_SUFFIX = (
-    "separate opaque bodies with clear silhouettes, exactly one head and two arms and two legs per person, "
+    "each character drawn as a separate complete figure with solid skin and clothing, "
+    "one head and two arms and two legs per character, "
     "no duplicate limbs, no extra limbs, no merged bodies"
 )
 _COUNT_ONLY_TAG = re.compile(

@@ -517,6 +517,22 @@ def _strip_multi_subject_text(value: str) -> str:
     return re.sub(r"\s+", " ", text).strip(" ,;")
 
 
+# 眼睛只有一对、面积小，在提示词里最容易被角色主 tag 覆盖，这里统一加权。
+_EYE_TAG_WEIGHT = 1.3
+
+
+def _eye_weighted_tag(value: Any) -> str:
+    text = _strip_multi_subject_text(str(value))
+    if not text:
+        return ""
+    if "(" in text:
+        return text
+    lowered = text.lower()
+    if lowered.endswith("_eyes") or lowered.endswith(" eyes"):
+        return f"({text}:{_EYE_TAG_WEIGHT})"
+    return text
+
+
 def _strip_prompt_fragments(value: str, fragments: tuple[str, ...]) -> str:
     text = str(value or "")
     for fragment in fragments:
@@ -1166,13 +1182,23 @@ _TYPE_TEMPLATES: dict[str, dict[str, str]] = {
     },
     "character": {
         "positive": (
-            "single adult fictional character, complete full-body character reference, "
-            f"{_FULL_BODY_FRAMING_POSITIVE}, {_VISIBLE_FACE_POSITIVE}, "
+            "single adult fictional character, "
+            "(nude:1.4), (topless:1.4), (completely undressed:1.4), "
+            "bare shoulders, bare arms, bare skin, no clothes on body, "
+            "upper body portrait, "
+            f"{_VISIBLE_FACE_POSITIVE}, "
             "consistent identity, clean neutral presentation, coherent anatomy, "
-            "card-friendly character composition"
+            "face and hair clearly visible"
         ),
         "negative": (
             "multiple characters, duplicate character, inconsistent identity, "
+            "(clothes:1.5), (clothing:1.5), (dress:1.5), (uniform:1.5), "
+            "(shirt:1.5), (jacket:1.5), (coat:1.5), (skirt:1.5), (gloves:1.5), "
+            "(trousers:1.5), (pants:1.5), (boots:1.5), (shoes:1.5), "
+            "(armor:1.5), (costume:1.5), (outfit:1.5), (cape:1.5), "
+            "(red coat:1.8), (long coat:1.8), (open jacket:1.8), "
+            "(black gloves:1.8), (fingerless gloves:1.8), (gloved hands:1.8), "
+            "(high heels:1.5), (thighhighs:1.5), (pantyhose:1.5), "
             "text, watermark, logo, collage, split view, multiple views, "
             f"{_FULL_BODY_FRAMING_NEGATIVE}, {_VISIBLE_FACE_NEGATIVE}"
         ),
@@ -1203,9 +1229,9 @@ CLIP_TOKEN_LIMIT = 77
 CHARS_PER_TOKEN = 4
 LAYER_BUDGET_TOKENS = {
     "thumbnail": 25,
-    "generation": 12,
+    "generation": 40,
     "type": 24,
-    "style": 8,
+    "style": 16,
 }
 
 
@@ -1425,9 +1451,9 @@ def build_prompt_snapshot(
 
     template = _TYPE_TEMPLATES[preset_type]
     core_tags = ", ".join(
-        _strip_multi_subject_text(str(tag))
+        _eye_weighted_tag(tag)
         for tag in (preset.get("tags") or [])
-        if _strip_multi_subject_text(str(tag))
+        if _eye_weighted_tag(tag)
     )
     core_prompt = str(preset.get("draw_prompt") or "")
     generation_prompt = _strip_multi_subject_text(core_prompt)

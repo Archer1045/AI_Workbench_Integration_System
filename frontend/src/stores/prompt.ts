@@ -1,4 +1,5 @@
 // 提示词 Agent 状态
+import { Modal } from 'antd';
 import useStore from 'resso';
 import { api, type PromptAgentResult, type PromptCaptionDetails } from '../api';
 import { createLegacyDocument, isPromptDocumentEmpty } from '../promptDocument';
@@ -243,31 +244,44 @@ export function sendToDraw(): void {
     !multiPerson && promptStore.reversedStructured && slotTags && hasAnySlotTag(slotTags)
       ? buildStructuredDocumentFromSlotTags(slotTags, prompt, drawStore.negativePrompt)
       : null;
-  if (!structuredDocument) {
-    // 分支 A：没有分槽标签（文生图）或开关关闭，保持旧行为；文档写成真正的 legacy，
-    // 避免旧结构化内容残留、resolver 按空文档拼出空提示词。
-    promptStore.status = '';
-    drawStore.groups = [
-      {
-        ...current,
-        prompt,
-        mode: 'legacy',
-        prompt_document: createLegacyDocument(prompt, drawStore.negativePrompt),
+  const commit = () => {
+    if (!structuredDocument) {
+      // 分支 A：没有分槽标签（文生图）或开关关闭，保持旧行为；文档写成真正的 legacy，
+      // 避免旧结构化内容残留、resolver 按空文档拼出空提示词。
+      promptStore.status = '';
+      drawStore.groups = [
+        {
+          ...current,
+          prompt,
+          mode: 'legacy',
+          prompt_document: createLegacyDocument(prompt, drawStore.negativePrompt),
+        },
+      ];
+    } else {
+      // 分支 B：分槽标签映射成结构化文档。
+      promptStore.status = '';
+      drawStore.groups = [{ ...current, prompt, mode: 'structured', prompt_document: structuredDocument }];
+    }
+    uiStore.activeTab = 'draw';
+    if (promptStore.autoDraw) {
+      void runDraw();
+    }
+  };
+  // 分支 C：绘画区已有结构化文档时先确认，取消则保留原文档和草稿，不覆盖、不自动出图。
+  if (current.mode === 'structured' && !isPromptDocumentEmpty(current.prompt_document)) {
+    Modal.confirm({
+      title: '覆盖绘画区文档',
+      content: '绘画区已有结构化文档，发送后会替换为新内容并清空当前草稿。确定替换吗？',
+      okText: '替换',
+      cancelText: '取消',
+      onOk: commit,
+      onCancel: () => {
+        promptStore.status = '已取消，保留绘画区原文档';
       },
-    ];
-  } else {
-    // 分支 B：分槽标签映射成结构化文档。
-    // 分支 C：绘画区已有结构化内容且提示词不同时明确提示，不静默覆盖。
-    promptStore.status =
-      current.mode === 'structured' && !isPromptDocumentEmpty(current.prompt_document)
-        ? '已用新的结构化内容覆盖绘画区文档'
-        : '';
-    drawStore.groups = [{ ...current, prompt, mode: 'structured', prompt_document: structuredDocument }];
+    });
+    return;
   }
-  uiStore.activeTab = 'draw';
-  if (promptStore.autoDraw) {
-    void runDraw();
-  }
+  commit();
 }
 
 // 用当前 details 重新生成分槽标签（不重新看图）；返回是否成功，失败时不覆盖用户草稿。

@@ -23,6 +23,7 @@ export function savePreset(name: string): void {
   const state: DrawPersistState = {
     model: drawStore.model,
     groups: drawStore.groups.map((group) => ({ ...group })),
+    sharedBlocks: drawStore.sharedBlocks.map((block) => ({ ...block })),
     negativePrompt: drawStore.negativePrompt,
     width: drawStore.width,
     height: drawStore.height,
@@ -48,6 +49,7 @@ export function applyPreset(name: string): boolean {
   const state = preset.state;
   drawStore.model = state.model;
   drawStore.groups = state.groups.map((group) => ({ ...group }));
+  drawStore.sharedBlocks = (state.sharedBlocks || []).map((block) => ({ ...block }));
   drawStore.negativePrompt = state.negativePrompt;
   drawStore.width = state.width;
   drawStore.height = state.height;
