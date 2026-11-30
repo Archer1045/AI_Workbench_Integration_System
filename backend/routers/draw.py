@@ -2501,6 +2501,12 @@ def _cleanup_inpaint_inputs(job: dict) -> None:
 
 
 def _run_inpaint_job(job_id: str) -> None:
+    """后台执行一次局部重绘（inpaint）任务，逐张生成并落库。
+
+    job 不存在时直接返回；每张 seed 在基础 seed 上递增（无基础 seed 则随机）；
+    循环每轮先看 stop_requested，置位则中止后续张数；
+    每条结果用 insert_draw_start 记录，edit_mode 固定 inpaint。
+    """
     job = INPAINT_JOBS.get(job_id)
     if not job:
         return

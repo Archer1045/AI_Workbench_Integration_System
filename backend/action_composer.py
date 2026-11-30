@@ -173,6 +173,13 @@ def _default_expression(key: str) -> str:
 
 
 def compile_recipe(payload: dict[str, Any]) -> dict[str, Any]:
+    """把角色状态与方向档位编译成一组标签。
+
+    校验 roles（最多 2 个，slot 默认 A/B，gender 仅 female/male，男男组合直接报错）；
+    每个角色缺省的部位状态用 _default_state() / _default_expression() 补齐；
+    方向取 direction_profile（默认 male_dominant）、dominant_role（默认 B）、receiving_role（默认 A）。
+    返回 {"ok", "errors", "warnings", "tags"}，errors 非空时调用方不应继续生成。
+    """
     errors: list[str] = []
     warnings: list[str] = []
     raw_roles = payload.get("roles")

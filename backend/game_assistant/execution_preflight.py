@@ -27,6 +27,13 @@ def preflight(
     store: CombatStore | None = None,
     confirmations: CraftEssenceConfirmationStore | None = None,
 ) -> ExecutionPreflightResult:
+    """执行前的只读预检：阵容、模拟、素材与模拟器可用性。
+
+    校验 combat profile 与 TeamPlan 存在且 quest 匹配，缺任一抛 PreflightError；
+    跑一次 simulate() 拿模拟结果，并读取战斗假设与 craft essence 人工确认状态；
+    用 task_resources.snapshot() 判断 emulator/adb 可用性；
+    essence 未确认且假设要求时返回 essence_status="blocked" 并附说明。
+    """
     combat_store = store or CombatStore()
     profile = combat_store.get_profile(request.quest_id)
     plan = combat_store.get_plan(request.plan_id)

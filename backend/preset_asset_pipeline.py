@@ -639,6 +639,13 @@ def _thumbnail_prompt_constraints(
     preset_type: str,
     preset: dict[str, Any],
 ) -> tuple[str, str, str, str, bool]:
+    """按预设类型与构图模式拼缩略图的正负提示词片段。
+
+    返回 (positive, negative, mode, scene, front_back_required)；
+    toy_character_context 用固定单人 + 玩具场景片段，其余模式走
+    _EXPANSION_THUMBNAIL_PROFILES 或按 expected_people 生成；
+    front_back 仅在人物类单角色且预设要求背面可见时为 True。
+    """
     framing = resolve_thumbnail_framing(preset_type, preset)
     mode = framing["mode"]
     scene = ""
@@ -811,6 +818,12 @@ def _thumbnail_validation_outcome(
     front_back_required: bool,
     data: dict[str, Any],
 ) -> tuple[list[str], list[str]]:
+    """把 VLM 质检结果转成失败项与警告项。
+
+    人数不符按预期人数报 single_person_required / n_person_required；
+    expansion_internal 只警告不失败；再依次检查头部、脸部、全身、服装、
+    玩具主体与隔离商品等可见性要求。
+    """
     failures: list[str] = []
     warnings: list[str] = []
     people_total = int(data.get("people_total") or 0)
@@ -930,6 +943,13 @@ def _validate_thumbnail_candidate(
     preset: dict[str, Any],
     snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """用 VLM 校验候选缩略图是否符合预设要求。
+
+    按 config.PRESET_ASSET_SEMANTIC_VALIDATION 决定是否校验（off/advisory）；
+    scene 类型直接跳过；读取 resolve_thumbnail_framing 的期望模式与构图，
+    把图片 base64 交给 vlm_model 返回 JSON 质检结果，
+    advisory 模式下失败只记 warning；结果写回候选的 validation 字段。
+    """
     mode = str(config.PRESET_ASSET_SEMANTIC_VALIDATION or "advisory").lower()
     if mode == "off" or preset_type == "scene":
         validation = {"status": "skipped", "reason": "disabled_or_scene"}
@@ -2104,6 +2124,13 @@ def _process_ai_item(
     job_id: str,
     item: dict[str, Any],
 ) -> tuple[int, str]:
+    """执行单个 AI 生成任务项：按 candidate_count 逐张生成候选并入库。
+
+    item["params"] 里的 snapshot 决定预设与参数；候选先以 queued 状态落库
+    （含 prompt / template_version / model / loras / 尺寸），每张 seed 由
+    _seed_for(snapshot, index) 得出；任务被取消时抛 PresetAssetCancelled。
+    返回 (成功张数, 状态)。
+    """
     snapshot = item["params"]
     preset = asset_service.resolve_preset(
         str(item["preset_type"]),

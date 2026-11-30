@@ -890,6 +890,12 @@ def _catalog_static_image_url(
 
 
 def _build_catalog_items_by_kind(restriction: bool) -> dict[str, list[dict[str, Any]]]:
+    """按预设类型汇总素材目录：预设列表 + 当前版本 + 来源 + 候选统计 + 任务统计。
+
+    restriction 为 True 时过滤受限预设；对每种 kind 批量取 active version / source /
+    candidate 聚合 / job item 聚合，再按 (preset_type, preset_id) 合并进每条预设，
+    返回 {kind: [item]}。
+    """
     definitions: list[tuple[preset_registry.PresetKind, list[dict[str, Any]]]] = []
     preset_types: list[str] = []
     for definition in preset_registry.PRESET_KINDS:
@@ -2055,6 +2061,13 @@ def recover_pending_write_journals() -> list[dict[str, str]]:
 
 
 def adopt_candidate(candidate_id: int, expected_revision: int | None = None) -> dict[str, Any]:
+    """把 ready 候选采纳为该预设的正式图。
+
+    校验候选存在且状态为 ready、预设仍可解析、角色版本未过期；
+    expected_revision 与当前 active 版本不一致时抛 409（防并发覆盖）；
+    缩略图必须落在 PRESET_ASSET_ROOT 内且尺寸等于目标 output_size；
+    最后用写租约串行化同一预设的正式素材操作，租约被占时返回 409。
+    """
     candidate = database.get_preset_asset_candidate(candidate_id)
     if not candidate:
         raise PresetAssetError("候选不存在", status_code=404)
@@ -2237,6 +2250,11 @@ def rollback_version(
     version: int,
     expected_revision: int | None = None,
 ) -> dict[str, Any]:
+    """回滚到指定历史版本。
+
+    校验预设存在、expected_revision 与当前 active 版本一致、目标版本与归档文件存在；
+    归档图片通过 validate_image_bytes 后，用写租约把该版本重新设为 active。
+    """
     resolve_preset(preset_type, preset_id)
     active = database.get_active_preset_asset_version(preset_type, preset_id)
     current_revision = int(active["id"]) if active else 0
