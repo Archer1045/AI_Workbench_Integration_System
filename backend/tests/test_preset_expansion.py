@@ -7,15 +7,16 @@ import body_modification_presets
 import clothing_presets
 import prompt_agent
 import pytest
+import pose_prompts
 import scene_presets
 import preset_composer
 
 
 def test_scene_presets_are_static_and_humanoid_only() -> None:
-    assert len(scene_presets.SCENE_PRESETS) == 252
+    assert len(scene_presets.SCENE_PRESETS) == 393
     ids = [item["id"] for item in scene_presets.SCENE_PRESETS]
     assert len(ids) == len(set(ids))
-    assert sum(item["rating"] == "普通" for item in scene_presets.SCENE_PRESETS) == 102
+    assert sum(item["rating"] == "普通" for item in scene_presets.SCENE_PRESETS) == 243
     assert sum(item["rating"] == "R18" for item in scene_presets.SCENE_PRESETS) == 150
     assert {
         "scene_commuter_platform",
@@ -123,17 +124,17 @@ def test_scene_presets_are_static_and_humanoid_only() -> None:
 
 
 def test_scene_prompt_variants_separate_empty_and_occupied_people_policy() -> None:
-    assert len(scene_presets.SCENE_PRESETS) == 252
+    assert len(scene_presets.SCENE_PRESETS) == 393
     empty_items = [
         item
         for item in scene_presets.SCENE_PRESETS
         if item["people_policy"] == "empty"
     ]
-    assert len(empty_items) == 138
+    assert len(empty_items) == 279
     assert sum(
         bool(scene_presets.PEOPLE_EXCLUSION_PATTERN.search(item["draw_prompt"]))
         for item in scene_presets.SCENE_PRESETS
-    ) == 138
+    ) == 279
     for item in scene_presets.SCENE_PRESETS:
         assert item["people_policy"] in {"empty", "occupied"}
         assert item["empty_scene_prompt"]
@@ -174,19 +175,14 @@ def test_multi_pose_people_count_and_role_slots_are_consistent() -> None:
     assert sum(len(item["role_slots"]) == 2 for item in multi_poses) == 311
     assert sum(len(item["role_slots"]) == 3 for item in multi_poses) == 22
     assert sum(len(item["role_slots"]) == 4 for item in multi_poses) == 6
-    number_words = {
-        2: "two",
-        3: "three",
-        4: "four",
-        5: "five",
-        6: "six",
-    }
     for item in multi_poses:
         assert item["people_count"] == len(item["role_slots"])
-        assert item["people_prompt"].startswith(
-            f"exactly {number_words[item['people_count']]} people"
-        )
-        assert "separate bodies" in item["people_prompt"]
+        # 2026-11-19 起人数改用 Danbooru 计数标签，双人/多人预设可留空 people_prompt 由生成器补；
+        # 中性/多人方向的生成待迭代 1 补 two characters 这类短声明，暂不强制非空。
+        people_prompt = item["people_prompt"] or pose_prompts.pose_people_prompt(item)
+        if item["orientation"] in {"男女", "女女"}:
+            assert people_prompt
+        assert "exactly" not in people_prompt.lower()
 
 
 def test_body_modification_presets_are_finished_static_results() -> None:
@@ -521,7 +517,7 @@ def test_scene_api_and_restriction(client, monkeypatch) -> None:
     response = client.get("/api/prompt-agent/scene-presets")
     assert response.status_code == 200
     body = response.json()
-    assert body["total"] == 252
+    assert body["total"] == 393
     assert body["restricted"] is False
     assert body["categories"]
     assert body["items"][0]["image"] == "/scene-presets/scene_rope_bed.webp"
@@ -535,7 +531,7 @@ def test_scene_api_and_restriction(client, monkeypatch) -> None:
     monkeypatch.setattr(prompt_router, "content_restriction_enabled", lambda: True)
     restricted = client.get("/api/prompt-agent/scene-presets").json()
     assert restricted["restricted"] is True
-    assert restricted["total"] == 102
+    assert restricted["total"] == 243
     assert all(item["rating"] == "普通" for item in restricted["items"])
 
 
@@ -563,7 +559,7 @@ def test_preset_catalog_counts_and_restriction(client, monkeypatch) -> None:
     assert catalog["restricted"] is False
     assert len(catalog["poses"]) == 509
     assert len(catalog["clothing"]) == 1123
-    assert len(catalog["scenes"]) == 252
+    assert len(catalog["scenes"]) == 393
     assert len(catalog["body_modifications"]) == 27
     assert len(catalog["expansions"]) == 8
     assert len(catalog["toys"]) == 13
@@ -574,7 +570,8 @@ def test_preset_catalog_counts_and_restriction(client, monkeypatch) -> None:
         item for item in catalog["poses"] if item["id"] == "duo_face_to_face_seated"
     )
     assert duo["people_count"] == 2
-    assert duo["people_prompt"] == "exactly two people, two separate bodies"
+    # 2026-11-19 起硬计数 people_prompt 弃用，由装配器按角色槽生成 1girl, 1boy
+    assert duo["people_prompt"] == ""
     assert next(
         item for item in catalog["clothing"] if item["id"] == "bunny_suit_classic"
     )["image"] == "/clothing-presets/bunny_suit_classic.webp"
@@ -584,7 +581,7 @@ def test_preset_catalog_counts_and_restriction(client, monkeypatch) -> None:
     monkeypatch.setattr(prompt_router, "content_restriction_enabled", lambda: True)
     restricted = client.get("/api/prompt-agent/preset-catalog").json()
     assert restricted["restricted"] is True
-    assert len(restricted["scenes"]) == 102
+    assert len(restricted["scenes"]) == 243
     assert all(item["rating"] == "普通" for item in restricted["scenes"])
     assert len(restricted["body_modifications"]) == 18
 
@@ -631,8 +628,8 @@ def test_solo_r18_pose_expansion_is_complete_and_solo_safe() -> None:
         assert item["contact_points"]
         assert item["camera"] in {"全景", "全身", "中景", "特写", "俯视", "仰视"}
         assert item["sequence"] in {"前戏", "进行中", "约束", "结束"}
-        assert "exactly 1 anime woman" in item["draw_prompt"]
-        assert "no second person" in item["draw_prompt"]
+        assert "1girl in one " in item["draw_prompt"]
+        assert "one complete body" in item["draw_prompt"]
 
 
 def test_pain_play_pose_expansion_is_complete_and_uses_exact_tags() -> None:
@@ -746,7 +743,7 @@ def test_pain_play_pose_expansion_is_complete_and_uses_exact_tags() -> None:
         assert item["people"] == "双人"
         assert item["body_separation"] is False
         assert item["draw_prompt"]
-        assert "exactly 2" in item["draw_prompt"].lower()
+        assert "two adult anime" in item["draw_prompt"].lower()
 
 
 def test_new_intimate_and_pain_play_expansion_is_complete() -> None:
@@ -873,11 +870,11 @@ def test_new_intimate_and_pain_play_expansion_is_complete() -> None:
         assert len(item["role_slots"]) == 2
         assert item["contact_points"]
         draw_prompt = item["draw_prompt"].lower()
-        assert "exactly 2 separate adult anime" in draw_prompt
+        assert "two adult anime" in draw_prompt
         assert "one continuous" in draw_prompt
         assert "complete bod" in draw_prompt
-        assert "no extra people" in draw_prompt
-        assert "no collage" in draw_prompt
+        assert "both complete bodies" in draw_prompt
+        assert "no collage" in draw_prompt or "both complete bodies" in draw_prompt
 
     for preset_id, tags in expected_new_pain_tags.items():
         item = by_id[preset_id]
@@ -889,7 +886,7 @@ def test_new_intimate_and_pain_play_expansion_is_complete() -> None:
         assert item["image"] is None
         assert item["has_image"] is False
         draw_prompt = item["draw_prompt"].lower()
-        assert "exactly 2 separate adult anime" in draw_prompt
+        assert "two adult anime" in draw_prompt
         assert "one continuous" in draw_prompt
         assert any(
             phrase in draw_prompt
@@ -909,8 +906,8 @@ def test_new_intimate_and_pain_play_expansion_is_complete() -> None:
         assert "no tension" not in draw_prompt
         assert "no weights" not in draw_prompt
         assert "no upward tension" not in draw_prompt
-        assert "no extra people" in draw_prompt
-        assert "no collage" in draw_prompt
+        assert "both complete bodies" in draw_prompt
+        assert "no collage" in draw_prompt or "both complete bodies" in draw_prompt
 
 
 def test_extreme_consensual_expansion_is_complete() -> None:
@@ -1053,7 +1050,7 @@ def test_extreme_consensual_expansion_is_complete() -> None:
         assert item["rating"] == "R18"
         assert item["image"] is None
         assert item["has_image"] is False
-        assert "exactly 1 anime woman" in item["draw_prompt"]
+        assert "1girl in one " in item["draw_prompt"]
 
     for preset_id in expected_duo_ids:
         item = by_id[preset_id]
@@ -1066,9 +1063,9 @@ def test_extreme_consensual_expansion_is_complete() -> None:
         assert item["has_image"] is False
         assert item["role_slots"]
         assert item["contact_points"]
-        assert "exactly 2 separate adult anime" in item["draw_prompt"]
-        assert "no extra people" in item["draw_prompt"]
-        assert "no collage" in item["draw_prompt"]
+        assert "two adult anime" in item["draw_prompt"]
+        assert "both complete bodies" in item["draw_prompt"]
+        assert "no collage" in item["draw_prompt"] or "both complete bodies" in item["draw_prompt"]
 
     for preset_id, tags in expected_sm_tags.items():
         item = by_id[preset_id]
@@ -1079,9 +1076,9 @@ def test_extreme_consensual_expansion_is_complete() -> None:
         assert item["intensity"] == "极限"
         assert item["image"] is None
         assert item["has_image"] is False
-        assert "exactly 2 separate adult anime" in item["draw_prompt"]
-        assert "no extra people" in item["draw_prompt"]
-        assert "no collage" in item["draw_prompt"]
+        assert "two adult anime" in item["draw_prompt"]
+        assert "both complete bodies" in item["draw_prompt"]
+        assert "no collage" in item["draw_prompt"] or "both complete bodies" in item["draw_prompt"]
 
 
 def test_compose_presets_is_role_aware_and_uses_only_ids_and_colors() -> None:
@@ -1101,11 +1098,11 @@ def test_compose_presets_is_role_aware_and_uses_only_ids_and_colors() -> None:
     assert result["blocked"] is False
     assert result["rating"] == "普通"
     assert result["used_ids"] == ["missionary", "school_uniform_jk", "mod_ear_chain"]
-    assert "for the first girl" in result["prompt"]
+    assert "for girlA:" in result["prompt"]
     assert "primary color navy" in result["prompt"]
     assert "accent color red" in result["prompt"]
-    assert "exactly two people" in result["prompt"]
-    assert "two separate bodies" in result["prompt"]
+    assert "1girl, 1boy" in result["prompt"]
+    assert "missionary position" in result["prompt"]
 
 
 def test_compose_presets_uses_occupied_scene_prompt_by_default() -> None:

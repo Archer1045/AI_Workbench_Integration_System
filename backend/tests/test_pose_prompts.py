@@ -90,7 +90,8 @@ def test_daily_pose_batch_adds_21_unique_non_previewed_presets():
         assert preset["image"] is None
         assert preset["has_image"] is False
         assert preset["source"] == "builtin"
-        assert preset["people_prompt"]
+        # 2026-11-19 起双人预设不再强制写 people_prompt，改由 pose_people_prompt 生成计数标签
+        assert pose_prompts.pose_people_prompt(preset)
         assert pose_prompts.pose_prompt(preset)
 
 
@@ -111,7 +112,7 @@ def test_daily_pose_candidates_are_available_from_api_and_composable(client):
     )
     assert composed.status_code == 200
     prompt = composed.json()["prompt"]
-    assert "exactly two people" in prompt
+    assert "1girl, 1boy" in prompt
     assert "forehead touch" in prompt
 
 
@@ -193,8 +194,8 @@ def test_duo_sex_pose_batch_adds_20_adult_in_progress_presets(client):
     )
     assert composed.status_code == 200
     prompt = composed.json()["prompt"]
-    assert "exactly two people" in prompt
-    assert "two separate bodies" in prompt
+    assert "2girls" in prompt
+    assert "two consenting adult women" in prompt
     assert "lesbian sex in progress" in prompt
     assert "futon" in prompt
 
@@ -209,6 +210,6 @@ def test_two_men_one_woman_pose_is_composable(client):
     )
     assert composed.status_code == 200
     prompt = composed.json()["prompt"]
-    assert "exactly three people" in prompt
-    assert "three separate bodies" in prompt
+    assert "1girl, 2boys" in prompt
+    assert "two men one woman" in prompt
     assert "round bed" in prompt

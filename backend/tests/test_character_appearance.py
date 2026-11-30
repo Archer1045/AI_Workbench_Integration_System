@@ -62,7 +62,7 @@ def test_character_appearance_unknown_draft_returns_no_hardcoded_tags(client, mo
 
 def test_draw_batch_new_limits_return_friendly_400(client):
     assert draw_module.MAX_GROUP_COUNT == 20
-    assert draw_module.MAX_TOTAL_COUNT == 100
+    assert draw_module.MAX_TOTAL_COUNT == 300
     response = client.post(
         "/api/draw/batch",
         json={

@@ -30,7 +30,7 @@ EXPECTED_PRESET_ASSET_TARGETS = {
         "quality": 95,
     },
     "clothing": {
-        "generation_size": (540, 960),
+        "generation_size": (832, 1216),
         "output_size": (270, 480),
         "format": "WEBP",
         "quality": 90,
@@ -42,7 +42,7 @@ EXPECTED_PRESET_ASSET_TARGETS = {
         "quality": 90,
     },
     "body": {
-        "generation_size": (540, 960),
+        "generation_size": (832, 1216),
         "output_size": (270, 480),
         "format": "WEBP",
         "quality": 90,
@@ -60,7 +60,7 @@ EXPECTED_PRESET_ASSET_TARGETS = {
         "quality": 90,
     },
     "character": {
-        "generation_size": (540, 960),
+        "generation_size": (832, 1216),
         "output_size": (270, 480),
         "format": "WEBP",
         "quality": 90,
@@ -353,7 +353,7 @@ def test_clothing_thumbnail_uses_neutral_workshop_style(workshop):
 
 
 def test_person_thumbnail_templates_keep_head_and_face_visible(workshop):
-    for preset_type in ("pose", "clothing", "body", "character"):
+    for preset_type in ("pose", "clothing", "body"):
         preset = _preset(preset_type, restricted=False)
         snapshot = pipeline.build_prompt_snapshot(
             preset_type,
@@ -390,8 +390,21 @@ def test_person_thumbnail_templates_keep_head_and_face_visible(workshop):
         assert "ghosted duplicate" in layers["thumbnail_negative"]
         assert "clear detailed face" in layers["thumbnail_positive"]
         assert "blank face" in layers["thumbnail_negative"]
-        if preset_type == "character":
-            assert snapshot["preset_version"] == int(preset["version"])
+
+    # character 类型按上半身肖像出图，全身取景约束不适用
+    character = _preset("character", restricted=False)
+    character_snapshot = pipeline.build_prompt_snapshot(
+        "character",
+        str(character["id"]),
+        {"model": "mock.safetensors"},
+    )
+    character_layers = character_snapshot["prompt_layers"]
+    assert "upper body portrait" in character_layers["type_positive"]
+    assert "single adult fictional character" in character_layers["type_positive"]
+    assert "face fully inside frame" in character_layers["type_positive"]
+    assert "close-up framing" in character_layers["type_negative"]
+    assert "faceless" in character_layers["type_negative"]
+    assert character_snapshot["preset_version"] == int(character["version"])
 
     scene = _preset("scene", restricted=False)
     scene_snapshot = pipeline.build_prompt_snapshot(
