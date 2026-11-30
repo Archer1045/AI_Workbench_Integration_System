@@ -5,11 +5,12 @@ import re
 import sqlite3
 from typing import Any
 
+import config
 import jieba
 
 import llm
 
-DB_PATH = __import__("pathlib").Path(r"D:\AI\hsr-data\hsr_assistant.sqlite")
+DB_PATH = config.game_data_dir("hsr-data") / "hsr_assistant.sqlite"
 
 SKILL_WORDS = ("技能", "战技", "终结技", "天赋", "普攻", "秘技")
 RANK_WORDS = ("星魂", "命座")

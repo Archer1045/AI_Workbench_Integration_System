@@ -19,9 +19,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+import config
+
 from . import battle_layout as layout
 
-ADB_DEFAULT = r"C:\Program Files\Netease\MuMu Player 12\nx_main\adb.exe"
+ADB_DEFAULT = str(config.ADB_PATH)
 DEVICE_DEFAULT = "emulator-5554"
 DISPLAY_DEFAULT = "2"
 SF_ID_DEFAULT = "4619827767814508545"
@@ -208,7 +210,7 @@ class MuMuController:
         device: str = DEVICE_DEFAULT,
         display: str = DISPLAY_DEFAULT,
         sf_id: str = SF_ID_DEFAULT,
-        shot_dir: Path | str = Path(r"D:\workSpace\code\.tmp\shots"),
+        shot_dir: Path | str = config.BATTLE_SHOT_DIR,
     ) -> None:
         self.adb = adb
         self.device = device

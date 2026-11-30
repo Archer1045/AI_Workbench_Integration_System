@@ -5,11 +5,12 @@ import re
 import sqlite3
 from typing import Any
 
+import config
 import jieba
 
 import llm
 
-DB_PATH = __import__("pathlib").Path(r"D:\AI\fgo-data\fgo_assistant.sqlite")
+DB_PATH = config.game_data_dir("fgo-data") / "fgo_assistant.sqlite"
 
 SKILL_WORDS = ("技能",)
 NP_WORDS = ("宝具", "大招", "宝具本")

@@ -10,13 +10,14 @@ from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Query
 
+import config
 import fgo_chat
 import llm
 from fastapi.responses import FileResponse, StreamingResponse
 
 router = APIRouter()
 
-DATA_DIR = Path(r"D:\AI\fgo-data")
+DATA_DIR = config.game_data_dir("fgo-data")
 DB_PATH = DATA_DIR / "fgo_assistant.sqlite"
 FACE_DIR = DATA_DIR / "faces"
 

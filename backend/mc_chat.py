@@ -13,11 +13,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import config
 import jieba
 
 import llm
 
-DATA_DIR = Path(r"D:\AI\mc-data")
+DATA_DIR = config.game_data_dir("mc-data")
 DB_PATH = DATA_DIR / "mc_assistant.sqlite"
 
 VERSIONS = ["1.7.10", "1.11", "1.13", "1.16", "1.20", "1.21"]

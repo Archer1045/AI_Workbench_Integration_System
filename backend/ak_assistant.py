@@ -12,12 +12,13 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Query
 
 import ak_chat
+import config
 import llm
 from fastapi.responses import FileResponse, StreamingResponse
 
 router = APIRouter()
 
-DATA_DIR = Path(r"D:\AI\ak-data")
+DATA_DIR = config.game_data_dir("ak-data")
 DB_PATH = DATA_DIR / "ak_assistant.sqlite"
 AVATAR_DIR = DATA_DIR / "avatars"
 

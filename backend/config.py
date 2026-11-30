@@ -50,6 +50,21 @@ DB_PATH = Path(_env("RIDER_STUDIO_DB", str(AI_PRODUCT_DIR / "rider_studio.db")))
 GAME_ASSISTANT_DB_PATH = Path(_env("GAME_ASSISTANT_DB", str(AI_PRODUCT_DIR / "game_assistant.db")))
 GAME_ASSISTANT_PRIVATE_DB_PATH = Path(_env("GAME_ASSISTANT_PRIVATE_DB", str(AI_PRODUCT_DIR / "game_assistant_private.db")))
 
+# 游戏知识库（明日方舟 / 碧蓝 / FGO / 星穹铁道 / 我的世界）的本地数据根。
+# 各模块只关心自己的子目录名，整体迁移时改 GAME_DATA_ROOT 一处即可。
+GAME_DATA_ROOT = Path(_env("GAME_DATA_ROOT", r"D:\AI"))
+# MuMu 模拟器的 adb（安卓调试桥），战斗执行器靠它发点击指令。
+ADB_PATH = Path(
+    _env("ADB_PATH", r"C:\Program Files\Netease\MuMu Player 12\nx_main\adb.exe")
+)
+# 战斗截图落盘目录。
+BATTLE_SHOT_DIR = Path(_env("BATTLE_SHOT_DIR", r"D:\workSpace\code\.tmp\shots"))
+
+
+def game_data_dir(folder: str) -> Path:
+    """拼出某个游戏模块的数据目录，例如 game_data_dir("ak-data")。"""
+    return GAME_DATA_ROOT / folder
+
 GAME_ASSISTANT_CONFIG_DIR = Path(_env("GAME_ASSISTANT_CONFIG_DIR", str(AI_PRODUCT_DIR / "game_assistant_config")))
 GAME_ASSISTANT_SOURCE_DIR = Path(_env("GAME_ASSISTANT_SOURCE_DIR", str(AI_PRODUCT_DIR / "game_assistant_sources")))
 GAME_ASSISTANT_SOURCE_ASSET_DIR = Path(
@@ -163,6 +178,10 @@ MODEL_SCAN_CACHE = Path(
     _env("MODEL_SCAN_CACHE", str(PROJECT_ROOT / "studio" / "backend" / "data" / "model_scan_cache.json"))
 )
 TAG_DB_PATH = Path(_env("DANBOORU_TAG_DB", r"D:\AI\danbooru-tags\danbooru_tags.db"))
+DANBOORU_WIKI_PATH = Path(
+    _env("DANBOORU_WIKI", r"D:\AI\danbooru-meta\danbooru_wiki_2026-04-28.jsonl")
+)
+TAG_ZH_PATH = Path(_env("DANBOORU_TAG_ZH", r"D:\AI\danbooru-tags\tag_zh.json"))
 CRAWL_STATE_PATH = Path(
     _env("DANBOORU_CRAWL_STATE", str(PROJECT_ROOT / "studio" / "backend" / "data" / "crawl_tasks.json"))
 )

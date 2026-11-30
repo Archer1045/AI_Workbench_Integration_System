@@ -11,13 +11,14 @@ from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Query
 
+import config
 import llm
 import mc_chat
 from fastapi.responses import FileResponse, StreamingResponse
 
 router = APIRouter()
 
-DATA_DIR = Path(r"D:\AI\mc-data")
+DATA_DIR = config.game_data_dir("mc-data")
 DB_PATH = DATA_DIR / "mc_assistant.sqlite"
 ICON_DIR = DATA_DIR / "icons"
 

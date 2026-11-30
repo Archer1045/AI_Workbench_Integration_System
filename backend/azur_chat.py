@@ -7,11 +7,12 @@ import re
 import sqlite3
 from typing import Any
 
+import config
 import jieba
 
 import llm
 
-DB_PATH = __import__("pathlib").Path(r"D:\AI\azur-data\azur_assistant.sqlite")
+DB_PATH = config.game_data_dir("azur-data") / "azur_assistant.sqlite"
 
 SKILL_WORDS = ("技能", "弹幕", "效果")
 EQUIP_WORDS = ("装备", "武器", "炮", "鱼雷", "飞机", "设备")

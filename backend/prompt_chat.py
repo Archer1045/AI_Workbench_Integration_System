@@ -10,13 +10,12 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from pathlib import Path
 from typing import Any
 
 import config
 
-TAG_DB = Path(r"D:\AI\danbooru-tags\danbooru_tags.db")
-WIKI = Path(r"D:\AI\danbooru-meta\danbooru_wiki_2026-04-28.jsonl")
+TAG_DB = config.TAG_DB_PATH
+WIKI = config.DANBOORU_WIKI_PATH
 
 COLOR_WORDS = ("发色", "瞳色", "头发", "眼睛", "眼瞳")
 

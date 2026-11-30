@@ -10,6 +10,7 @@ from pydantic import BaseModel
 
 import agent_capabilities
 import agent_router
+import config
 import llm
 
 router = APIRouter()
@@ -123,7 +124,7 @@ def agent_chat_stream(request: AgentChatRequest):
 
             try:
                 resp = requests.post(
-                    "http://127.0.0.1:8500" + stream_path,
+                    f"http://127.0.0.1:{config.BACKEND_PORT}" + stream_path,
                     json={"query": q},
                     stream=True,
                     timeout=300,

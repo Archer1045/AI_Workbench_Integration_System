@@ -10,11 +10,12 @@ import re
 import sqlite3
 from typing import Any
 
+import config
 import jieba
 
 import llm
 
-DB_PATH = __import__("pathlib").Path(r"D:\AI\ak-data\ak_assistant.sqlite")
+DB_PATH = config.game_data_dir("ak-data") / "ak_assistant.sqlite"
 
 # 意图关键词
 SKILL_WORDS = ("技能", "几技能", "什么效果", "效果")

@@ -12,6 +12,8 @@ import sqlite3
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+import config
+
 
 @dataclass
 class CapabilityResult:
@@ -172,7 +174,7 @@ class PromptCapability:
             import requests
 
             resp = requests.post(
-                "http://127.0.0.1:8500/api/prompt-agent/chat",
+                f"http://127.0.0.1:{config.BACKEND_PORT}/api/prompt-agent/chat",
                 json={"messages": [{"role": "user", "content": query}]},
                 timeout=120,
             )

@@ -14,12 +14,13 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Query
 
 import azur_chat
+import config
 import llm
 from fastapi.responses import FileResponse, StreamingResponse
 
 router = APIRouter()
 
-DATA_DIR = Path(r"D:\AI\azur-data")
+DATA_DIR = config.game_data_dir("azur-data")
 DB_PATH = DATA_DIR / "azur_assistant.sqlite"
 ICON_DIR = DATA_DIR / "icons"
 

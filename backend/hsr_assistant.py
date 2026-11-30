@@ -7,13 +7,14 @@ from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Query
 
+import config
 import hsr_chat
 import llm
 from fastapi.responses import FileResponse, StreamingResponse
 
 router = APIRouter()
 
-DATA_DIR = Path(r"D:\AI\hsr-data")
+DATA_DIR = config.game_data_dir("hsr-data")
 DB_PATH = DATA_DIR / "hsr_assistant.sqlite"
 ICON_DIR = DATA_DIR / "icons"
 

@@ -78,8 +78,10 @@ R18_TAG_DICTIONARY = {
 
 from pathlib import Path
 
+import config
+
 # 2026-11-06：本地 tag 中文表（2,200 条高频 tag），优先于 LLM 翻译
-TAG_ZH_PATH = Path(r"D:\AI\danbooru-tags\tag_zh.json")
+TAG_ZH_PATH = config.TAG_ZH_PATH
 TAG_ZH_TABLE: dict[str, str] = {}
 
 

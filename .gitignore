@@ -30,3 +30,7 @@ $null
 # 临时备份文件
 *.bak-*
 
+# 本地运行时数据、渲染产物与一次性脚本；blender_scripts 是源码，保留
+backend/data/*
+!backend/data/blender_scripts/
+

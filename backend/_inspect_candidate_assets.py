@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from pathlib import Path
 
-
-db = Path(r"D:\workSpace\code\ai-workbench\AIproduct\rider_studio.db")
+# 一次性排查脚本，保留环境变量入口方便换库
+_DEFAULT_DB = r"D:\workSpace\code\ai-workbench\AIproduct\rider_studio.db"
+db = Path(os.environ.get("RIDER_STUDIO_DB", _DEFAULT_DB))
 conn = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
 conn.row_factory = sqlite3.Row
 rows = conn.execute(
