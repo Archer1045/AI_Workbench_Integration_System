@@ -53,7 +53,7 @@ export default function DashboardOverview({
       key: 'train',
       score: data?.overview.train.count || 0,
       node: (
-        <div className="module-card" onClick={() => { uiStore.activeTab = 'train'; }}>
+        <div className="module-card" onClick={() => { uiStore.activeTab = 'trainRun'; }}>
           <div className="module-card-header"><b>LoRA 训练</b><Tag>{data?.overview.train.count ?? 0} 次</Tag></div>
           <div className="module-card-stats">{renderStatusTags(data?.overview.train.status)}</div>
           <div className="module-card-footer">

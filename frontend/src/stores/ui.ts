@@ -15,7 +15,9 @@ export type TabKey =
   | 'presetLibrary'
   | 'presetAssets'
   | 'records'
-  | 'train'
+  | 'trainData'
+  | 'trainRun'
+  | 'trainCompare'
   | 'companion'
   | 'settings'
   | 'video';

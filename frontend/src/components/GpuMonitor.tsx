@@ -157,7 +157,11 @@ export default function GpuMonitor() {
       placement="bottomRight"
     >
       <Tooltip title="实时 GPU 利用率、显存与当前驻留模型">
-        <Button size="small" icon={<DesktopOutlined />} className={memWarning ? 'gpu-button-warning' : undefined}>
+        <Button
+          size="small"
+          icon={<DesktopOutlined />}
+          className={`meta-pill${memWarning ? " gpu-button-warning" : ""}`}
+        >
           {info ? `GPU ${info.util}% · ${formatGb(info.memory_used_mb)}` : 'GPU --'}
         </Button>
       </Tooltip>

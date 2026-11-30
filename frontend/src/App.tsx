@@ -1,5 +1,5 @@
 // 工作台主布局：服务状态栏 + 四个工作区
-import { Button, Layout, Menu, Space, Switch, Tabs, Tag, Tooltip } from "antd";
+import { Button, Layout, Menu, Popover, Space, Switch, Tabs, Tag, Tooltip } from "antd";
 import { lazy, Suspense, useEffect } from "react";
 import AutoShutdownBanner from "./components/AutoShutdownBanner";
 import GpuMonitor from "./components/GpuMonitor";
@@ -28,7 +28,9 @@ const HsrPanel = lazy(() => import("./components/HsrPanel"));
 const AgentPanel = lazy(() => import("./components/AgentPanel"));
 const AzurPanel = lazy(() => import("./components/AzurPanel"));
 const VideoPanel = lazy(() => import("./components/VideoPanel"));
-const TrainPanel = lazy(() => import("./components/TrainPanel"));
+const TrainDataPanel = lazy(() => import("./components/train/TrainDataPanel"));
+const TrainRunPanel = lazy(() => import("./components/train/TrainRunPanel"));
+const TrainComparePanel = lazy(() => import("./components/train/TrainComparePanel"));
 const PromptAgent = lazy(() => import("./components/PromptAgent"));
 const PresetAssetWorkshopPanel = lazy(() => import("./components/PresetAssetWorkshopPanel"));
 const PresetLibraryPanel = lazy(() => import("./components/PresetLibraryPanel"));
@@ -52,7 +54,9 @@ const PANELS: Record<TabKey, { label: string; render: () => JSX.Element }> = {
   agentAssistant: { label: "总助手", render: () => <AgentPanel /> },
   azurAssistant: { label: "碧蓝航线", render: () => <AzurPanel /> },
   video: { label: "AI 动画", render: () => <VideoPanel /> },
-  train: { label: "LoRA 训练", render: () => <TrainPanel /> },
+  trainData: { label: "训练数据", render: () => <TrainDataPanel /> },
+  trainRun: { label: "训练台", render: () => <TrainRunPanel /> },
+  trainCompare: { label: "训练对比", render: () => <TrainComparePanel /> },
   prompt: { label: "提示词 Agent", render: () => <PromptAgent /> },
   presetLibrary: { label: "预设库", render: () => <PresetLibraryPanel /> },
   presetAssets: { label: "预设工坊", render: () => <PresetAssetWorkshopPanel /> },
@@ -102,10 +106,47 @@ export default function App() {
     };
   });
 
+  // 系统状态弹层：Ollama / ComfyUI 状态与启停，顶栏只留一个胶囊入口
+  const servicePopover = (
+    <div className="service-popover">
+      <div className="service-row">
+        <span className={`status-dot${ollama ? "" : " off"}`} />
+        <span className="service-name">Ollama</span>
+        <Tag color={ollama ? "green" : "red"}>{ollama ? "运行中" : "未运行"}</Tag>
+        <Button
+          size="small"
+          loading={loading.ollama}
+          onClick={() => void toggleService("ollama", !ollama)}
+        >
+          {ollama ? "停止" : "启动"}
+        </Button>
+      </div>
+      <div className="service-row">
+        <span className={`status-dot${comfyui ? "" : " off"}`} />
+        <span className="service-name">ComfyUI</span>
+        <Tag color={comfyui ? "green" : "red"}>{comfyui ? "运行中" : "未运行"}</Tag>
+        <Button
+          size="small"
+          loading={loading.comfyui}
+          onClick={() => void toggleService("comfyui", !comfyui)}
+        >
+          {comfyui ? "停止" : "启动"}
+        </Button>
+      </div>
+    </div>
+  );
+  const servicesHealthy = Number(ollama) + Number(comfyui);
+
   return (
     <Layout className="app-layout">
       <Layout.Header className="app-header">
-        <div className="brand">AI工作台</div>
+        <div className="brand">
+          <span className="brand-logo">AI</span>
+          <span className="brand-text">
+            <b>AI 工作台</b>
+            <i>CREATIVE STUDIO</i>
+          </span>
+        </div>
         <Menu
           mode="horizontal"
           selectedKeys={[uiStore.activeTab]}
@@ -131,26 +172,12 @@ export default function App() {
               <span>内容限制</span>
             </Space>
           </Tooltip>
-          <Tag color={ollama ? "green" : "red"}>
-            Ollama {ollama ? "运行中" : "未运行"}
-          </Tag>
-          <Button
-            size="small"
-            loading={loading.ollama}
-            onClick={() => void toggleService("ollama", !ollama)}
-          >
-            {ollama ? "停止" : "启动"}
-          </Button>
-          <Tag color={comfyui ? "green" : "red"}>
-            ComfyUI {comfyui ? "运行中" : "未运行"}
-          </Tag>
-          <Button
-            size="small"
-            loading={loading.comfyui}
-            onClick={() => void toggleService("comfyui", !comfyui)}
-          >
-            {comfyui ? "停止" : "启动"}
-          </Button>
+          <Popover content={servicePopover} trigger="click" placement="bottomRight">
+            <Button size="small" className="meta-pill">
+              <span className={`status-dot${servicesHealthy === 2 ? "" : " off"}`} />
+              系统状态 {servicesHealthy}/2
+            </Button>
+          </Popover>
         </Space>
       </Layout.Header>
       <AutoShutdownBanner />

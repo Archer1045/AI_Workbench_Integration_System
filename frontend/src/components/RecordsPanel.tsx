@@ -718,7 +718,7 @@ export default function RecordsPanel() {
                 ))}
               </div>
               <div className="module-card-grid">
-                <div className="module-card" onClick={() => { uiStore.activeTab = 'train'; }}>
+                <div className="module-card" onClick={() => { uiStore.activeTab = 'trainRun'; }}>
                   <div className="module-card-header">
                     <b>LoRA 训练</b>
                     <Tag>{moduleData?.train?.count ?? 0} 次</Tag>

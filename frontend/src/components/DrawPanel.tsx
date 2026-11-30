@@ -1,6 +1,6 @@
 // AI 绘画工作区：多组提示词批量生成 + 标签中英对照
-import { AppstoreOutlined, ArrowDownOutlined, ArrowUpOutlined, CopyOutlined, DatabaseOutlined, DeleteOutlined, DownOutlined, HolderOutlined, InfoCircleOutlined, InteractionOutlined, LeftOutlined, PictureOutlined, PlusOutlined, RedoOutlined, RightOutlined, SaveOutlined, SettingOutlined, StarFilled, StarOutlined, StopOutlined, UndoOutlined, UnorderedListOutlined, UpOutlined } from '@ant-design/icons';
-import { Button, Checkbox, Collapse, Drawer, Image, Input, InputNumber, message, Modal, Popconfirm, Segmented, Select, Space, Switch, Table, Tag, Tooltip } from 'antd';
+import { AppstoreOutlined, ArrowDownOutlined, ArrowUpOutlined, CopyOutlined, DatabaseOutlined, DeleteOutlined, DownOutlined, HighlightOutlined, HolderOutlined, InfoCircleOutlined, InteractionOutlined, LeftOutlined, MoreOutlined, PictureOutlined, PlusOutlined, RedoOutlined, ReloadOutlined, RightOutlined, SaveOutlined, SettingOutlined, StarFilled, StarOutlined, StopOutlined, SwapOutlined, UndoOutlined, UnorderedListOutlined, UpOutlined } from '@ant-design/icons';
+import { Button, Checkbox, Collapse, Drawer, Dropdown, Image, Input, InputNumber, message, Modal, Popconfirm, Segmented, Select, Space, Switch, Table, Tag, Tooltip } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import type { MenuProps } from 'antd';
 import { useEffect, useRef, useState } from 'react';
@@ -116,25 +116,33 @@ import {
 import { applyOutfitSetToDocument } from '../outfitSets';
 import {
   addGroup,
+  addSharedBlock,
   clearDrawResult,
+  composeGroupPrompt,
   createDrawGroup,
   duplicateGroup,
   drawStore,
+  groupHasPrompt,
+  groupHasSharedBlocks,
   moveGroupTo,
   removeGroup,
+  removeSharedBlock,
   regenerateCurrent,
   resumeDrawTask,
   restoreDrawLast,
   runDraw,
   saveDrawState,
   setGroupMode,
+  setGroupSharedBlocks,
   stopDraw,
   updateGroupDocument,
   updateGroupEnabled,
   updateLegacyBodyProfile,
   updateGroupCount,
   updateGroupPrompt,
+  updateSharedBlock,
   type DrawGroup,
+  type SharedTagBlock,
 } from '../stores/draw';
 import { getRuntimeConfig } from '../stores/runtimeConfig';
 import { projectedDrawElapsed } from '../drawTiming';
@@ -472,6 +480,7 @@ export default function DrawPanel({
   const {
     model,
     groups,
+    sharedBlocks,
     negativePrompt,
     width,
     height,
@@ -501,6 +510,33 @@ export default function DrawPanel({
   const [elapsed, setElapsed] = useState(0);
   const [previewIndex, setPreviewIndex] = useState(0);
   const [batchCompare, setBatchCompare] = useState(false);
+  const [previewFileSize, setPreviewFileSize] = useState('');
+
+  // 当前预览图的文件大小：走 HEAD 拿 Content-Length，失败就不显示
+  const previewImageUrl = results[previewIndex]?.image_url || '';
+  useEffect(() => {
+    if (!previewImageUrl) {
+      setPreviewFileSize('');
+      return;
+    }
+    let cancelled = false;
+    fetch(previewImageUrl, { method: 'HEAD' })
+      .then((response) => {
+        const len = Number(response.headers.get('content-length') || 0);
+        if (cancelled || !len) {
+          return;
+        }
+        setPreviewFileSize(
+          len >= 1024 * 1024
+            ? `${(len / 1024 / 1024).toFixed(2)} MB`
+            : `${Math.round(len / 1024)} KB`,
+        );
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [previewImageUrl]);
   const [navMode, setNavMode] = useState<'loop' | 'stop'>('loop');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [outlineOpen, setOutlineOpen] = useState(false);
@@ -544,6 +580,38 @@ export default function DrawPanel({
   const [presetCompositionOpen, setPresetCompositionOpen] = useState(false);
   const [presetCenterOpen, setPresetCenterOpen] = useState(false);
   const [outfitSetOpen, setOutfitSetOpen] = useState(false);
+  const [editingSharedBlockId, setEditingSharedBlockId] = useState<string | null>(null);
+  const [replacingSharedBlockId, setReplacingSharedBlockId] = useState<string | null>(null);
+  const [replaceTargetId, setReplaceTargetId] = useState<string>('__none__');
+
+  // 批量替换共享块引用：把各组 sharedBlockIds 里的源块换成目标块，targetId 为 null 时移除
+  const replaceSharedBlockRefs = (sourceId: string, targetId: string | null) => {
+    groups.forEach((group) => {
+      const ids = group.sharedBlockIds || [];
+      if (!ids.includes(sourceId)) {
+        return;
+      }
+      const next = ids
+        .map((id) => (id === sourceId ? targetId : id))
+        .filter((id): id is string => Boolean(id))
+        .filter((id, index, arr) => arr.indexOf(id) === index);
+      setGroupSharedBlocks(group.id, next);
+    });
+  };
+
+  // 切换某个组是否引用某个共享块
+  const toggleGroupSharedBlock = (groupId: string, blockId: string) => {
+    const group = groups.find((item) => item.id === groupId);
+    if (!group) {
+      return;
+    }
+    const ids = group.sharedBlockIds || [];
+    const next = ids.includes(blockId)
+      ? ids.filter((id) => id !== blockId)
+      : [...ids, blockId];
+    setGroupSharedBlocks(groupId, next);
+  };
+
   const [compositionInitialSelection, setCompositionInitialSelection] =
     useState<{
       kind: string;
@@ -572,6 +640,7 @@ export default function DrawPanel({
   const [comboManageOpen, setComboManageOpen] = useState(false);
   const [comboName, setComboName] = useState('');
   const [visualReview, setVisualReview] = useState(true);
+  const [peopleGuard, setPeopleGuard] = useState(false);
   const [validationText, setValidationText] = useState('');
   const [internalActiveGroupId, setInternalActiveGroupId] = useState(
     groups[0]?.id || '',
@@ -740,6 +809,10 @@ export default function DrawPanel({
       .get<{ enabled: boolean }>('/settings/visual-review')
       .then((res) => setVisualReview(Boolean(res.data.enabled)))
       .catch(() => undefined);
+    api
+      .get<{ enabled: boolean }>('/settings/people-guard')
+      .then((res) => setPeopleGuard(Boolean(res.data.enabled)))
+      .catch(() => undefined);
   }, []);
 
   useEffect(() => {
@@ -843,6 +916,7 @@ export default function DrawPanel({
     saveDrawState({
       model,
       groups,
+      sharedBlocks,
       negativePrompt,
       width,
       height,
@@ -853,7 +927,7 @@ export default function DrawPanel({
       loraStrengthClip,
       loraStrengths,
     });
-  }, [model, groups, negativePrompt, width, height, steps, cfg, loras, loraStrengthModel, loraStrengthClip, loraStrengths]);
+  }, [model, groups, sharedBlocks, negativePrompt, width, height, steps, cfg, loras, loraStrengthModel, loraStrengthClip, loraStrengths]);
 
   useEffect(() => {
     try {
@@ -2140,6 +2214,12 @@ export default function DrawPanel({
   const renderGroupEditor = (group: (typeof groups)[number]) => {
     if (group.mode === 'legacy') {
       const legacyCharacter = createPromptCharacter(0, group.body_profile);
+      const sharedCount = group.sharedBlockIds?.length ?? 0;
+      const composedPreview = composeGroupPrompt(group, drawStore.sharedBlocks);
+      const sharedCountTags = (group.sharedBlockIds || [])
+        .flatMap((id) => sharedBlocks.find((block) => block.id === id)?.tags.split(',') || [])
+        .map((tag) => tag.trim())
+        .filter((tag) => /^(?:\d+\s*)?(?:girls?|boys?|solo|people|persons)$/i.test(tag));
       return (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0 }}>
           {renderBodyProfileControls(group, legacyCharacter)}
@@ -2148,6 +2228,34 @@ export default function DrawPanel({
             value={group.prompt}
             onChange={(event) => updateGroupPrompt(group.id, event.target.value)}
           />
+          {sharedBlocks.length > 0 ? (
+            <div className="group-shared-picker">
+              <span>引用共享块</span>
+              <Select
+                mode="multiple"
+                size="small"
+                placeholder="不引用则只用自己的提示词"
+                value={group.sharedBlockIds || []}
+                onChange={(value) => setGroupSharedBlocks(group.id, value)}
+                options={sharedBlocks.map((block) => ({
+                  value: block.id,
+                  label: `${block.name}（${block.position === 'prefix' ? '主体' : '附加'}）`,
+                }))}
+                style={{ minWidth: 220 }}
+              />
+              {sharedCount > 0 ? (
+                <div className="group-shared-preview">
+                  <span>拼接后：</span>
+                  <code>{composedPreview}</code>
+                </div>
+              ) : null}
+              {sharedCountTags.length > 0 ? (
+                <div className="group-shared-warning">
+                  共享块里带了人数标签（{sharedCountTags.join('、')}），建议由组自己写人数，否则去重后可能漏算。
+                </div>
+              ) : null}
+            </div>
+          ) : null}
         </div>
       );
     }
@@ -2685,42 +2793,43 @@ export default function DrawPanel({
         </div>
       ) : null}
       <div className="draw-grid">
-      <div className="controls panel-box">
-        <div className="controls-scroll">
-        <Button icon={<DatabaseOutlined />} block onClick={() => setPromptSetsOpen(true)} style={{ marginBottom: 8 }}>
-          提示词集
-        </Button>
-        <Button
-          icon={<UnorderedListOutlined />}
-          block
-          onClick={() => setFragmentsOpen(true)}
-          style={{ marginBottom: 8 }}
-        >
-          提示词片段
-        </Button>
-        <Button icon={<PictureOutlined />} block onClick={() => setImageLibraryOpen(true)} style={{ marginBottom: 8 }}>
-          图片库
-        </Button>
-        <Button
-          icon={<AppstoreOutlined />}
-          block
-          type="primary"
-          onClick={() => setPresetCenterOpen(true)}
-          style={{ marginBottom: 8 }}
-        >
-          预设选择器
-        </Button>
-        <Button
-          block
-          onClick={() => setOutfitSetOpen(true)}
-          style={{ marginBottom: 8 }}
-        >
-          服装套装
-        </Button>
+      <div className="draw-left">
+        <div className="panel-box draw-card">
+          <div className="draw-card-head">
+            <span>创作工具</span>
+            <em>从预设快速开始</em>
+          </div>
+          <Button
+            type="primary"
+            block
+            size="large"
+            icon={<AppstoreOutlined />}
+            onClick={() => setPresetCenterOpen(true)}
+          >
+            预设选择器
+          </Button>
+          <div className="draw-tool-grid">
+            <Button icon={<DatabaseOutlined />} block onClick={() => setPromptSetsOpen(true)}>
+              提示词集
+            </Button>
+            <Button icon={<UnorderedListOutlined />} block onClick={() => setFragmentsOpen(true)}>
+              提示词片段
+            </Button>
+            <Button icon={<PictureOutlined />} block onClick={() => setImageLibraryOpen(true)}>
+              图片库
+            </Button>
+            <Button block onClick={() => setOutfitSetOpen(true)}>
+              服装套装
+            </Button>
+          </div>
+        </div>
+        <div className="panel-box draw-card">
+          <div className="draw-card-head">
+            <span>提示词组</span>
+            <Tag color="green">草稿已保存</Tag>
+          </div>
         <div className="group-list-heading">
-          <label>提示词组</label>
           <Space size={4} wrap>
-            <Tag color="green">草稿自动保存</Tag>
             <Tooltip title="撤销提示词/参数修改（Ctrl+Z）">
               <Button
                 size="small"
@@ -2766,6 +2875,260 @@ export default function DrawPanel({
             </Button>
           </Space>
         </div>
+        <div className="shared-blocks">
+          <div className="shared-blocks-head">
+            <div className="shared-blocks-title-line">
+              <span className="shared-blocks-title">共享标签块</span>
+              <span className="shared-blocks-hint">
+                被引用时主体块拼到最前、附加块拼到最后，只对文本组生效
+              </span>
+            </div>
+            <Button size="small" type="text" icon={<PlusOutlined />} onClick={() => addSharedBlock()}>
+              新建
+            </Button>
+          </div>
+          {sharedBlocks.length === 0 ? (
+            <div className="shared-blocks-empty">
+              还没有共享块。新建后可被多个提示词组引用，例如「角色 A」放主体、「海边白裙」放附加。
+            </div>
+          ) : (
+            <div className="shared-block-list">
+              {sharedBlocks.map((block) => {
+                const refGroups = groups.filter((group) =>
+                  (group.sharedBlockIds || []).includes(block.id),
+                );
+                const tagCount = block.tags
+                  .split(',')
+                  .map((tag) => tag.trim())
+                  .filter(Boolean).length;
+                return (
+                  <div className="shared-block-row" key={block.id}>
+                    <span className="shared-block-name" title={block.name}>
+                      {block.name || '未命名'}
+                    </span>
+                    <Tag color={block.position === 'prefix' ? 'geekblue' : 'purple'}>
+                      {block.position === 'prefix' ? '主体' : '附加'}
+                    </Tag>
+                    <span className={`shared-block-meta${refGroups.length > 0 ? '' : ' muted'}`}>
+                      {refGroups.length > 0 ? `${refGroups.length} 组引用` : '未引用'}
+                    </span>
+                    <span className="shared-block-meta">{tagCount} 标签</span>
+                    <span className="shared-block-actions">
+                      <Button
+                        size="small"
+                        type="text"
+                        onClick={() => setEditingSharedBlockId(block.id)}
+                      >
+                        编辑
+                      </Button>
+                      <Button
+                        size="small"
+                        type="text"
+                        icon={<SwapOutlined />}
+                        disabled={refGroups.length === 0}
+                        title={refGroups.length === 0 ? '还没有组引用它，无需替换' : '替换引用：把各组的引用改成别的块'}
+                        onClick={() => {
+                          setReplaceTargetId('__none__');
+                          setReplacingSharedBlockId(block.id);
+                        }}
+                      />
+                      <Popconfirm
+                        title="删除共享块"
+                        description={
+                          refGroups.length > 0
+                            ? `这个块被 ${refGroups.length} 组引用，删除后这些组会恢复成只用组自己的提示词。`
+                            : '确定删除这个共享块？'
+                        }
+                        okText="删除"
+                        cancelText="取消"
+                        okButtonProps={{ danger: true }}
+                        onConfirm={() => removeSharedBlock(block.id)}
+                      >
+                        <Button size="small" type="text" danger icon={<DeleteOutlined />} title="删除" />
+                      </Popconfirm>
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+        <Modal
+          open={editingSharedBlockId !== null}
+          title="编辑共享块"
+          onCancel={() => setEditingSharedBlockId(null)}
+          footer={
+            <Button type="primary" onClick={() => setEditingSharedBlockId(null)}>
+              完成
+            </Button>
+          }
+          width={520}
+        >
+          {(() => {
+            const block = sharedBlocks.find((item) => item.id === editingSharedBlockId);
+            if (!block) {
+              return null;
+            }
+            const refGroups = groups
+              .map((group, index) => ({ group, label: `组 ${index + 1}` }))
+              .filter(({ group }) => (group.sharedBlockIds || []).includes(block.id));
+            const tags = block.tags
+              .split(',')
+              .map((tag) => tag.trim())
+              .filter(Boolean);
+            return (
+              <Space direction="vertical" size={12} style={{ width: '100%' }}>
+                <div>
+                  <div className="shared-block-field-label">名称</div>
+                  <Input
+                    value={block.name}
+                    placeholder="例如：角色 A"
+                    onChange={(event) => updateSharedBlock(block.id, { name: event.target.value })}
+                  />
+                </div>
+                <div>
+                  <div className="shared-block-field-label">类型</div>
+                  <Select
+                    value={block.position}
+                    onChange={(value) =>
+                      updateSharedBlock(block.id, { position: value as SharedTagBlock['position'] })
+                    }
+                    style={{ width: '100%' }}
+                    options={[
+                      { value: 'prefix', label: '主体（前）：拼到每组最前面' },
+                      { value: 'suffix', label: '附加（后）：拼到每组最后面' },
+                    ]}
+                  />
+                </div>
+                <div>
+                  <div className="shared-block-field-label">标签</div>
+                  <Input.TextArea
+                    rows={5}
+                    value={block.tags}
+                    placeholder="逗号分隔的 tag，不要写人数标签（solo / 1girl / 2girls 由各组自己写）"
+                    onChange={(event) => updateSharedBlock(block.id, { tags: event.target.value })}
+                  />
+                  <div className="shared-block-tagcount">共 {tags.length} 个标签</div>
+                </div>
+                <div>
+                  <div className="shared-block-field-label">
+                    被引用的组
+                    <span className="shared-block-ref-count">
+                      已引用 {refGroups.length} / 共 {groups.length} 组，点击切换
+                    </span>
+                  </div>
+                  <div className="shared-block-refs">
+                    {groups.map((group, index) => {
+                      const checked = (group.sharedBlockIds || []).includes(block.id);
+                      return (
+                        <Tag
+                          key={group.id}
+                          color={checked ? 'blue' : undefined}
+                          className={`shared-block-ref-tag${checked ? ' checked' : ''}`}
+                          onClick={() => toggleGroupSharedBlock(group.id, block.id)}
+                        >
+                          组 {index + 1}
+                        </Tag>
+                      );
+                    })}
+                  </div>
+                  {groups.length > 0 ? (
+                    <Space size={4} style={{ marginTop: 4 }}>
+                      <Button
+                        size="small"
+                        type="link"
+                        onClick={() =>
+                          groups.forEach((group) => {
+                            if (!(group.sharedBlockIds || []).includes(block.id)) {
+                              toggleGroupSharedBlock(group.id, block.id);
+                            }
+                          })
+                        }
+                      >
+                        全部引用
+                      </Button>
+                      <Button
+                        size="small"
+                        type="link"
+                        onClick={() =>
+                          groups.forEach((group) => {
+                            if ((group.sharedBlockIds || []).includes(block.id)) {
+                              toggleGroupSharedBlock(group.id, block.id);
+                            }
+                          })
+                        }
+                      >
+                        全部移除
+                      </Button>
+                    </Space>
+                  ) : null}
+                </div>
+              </Space>
+            );
+          })()}
+        </Modal>
+        <Modal
+          open={replacingSharedBlockId !== null}
+          title="替换共享块引用"
+          onCancel={() => setReplacingSharedBlockId(null)}
+          onOk={() => {
+            if (!replacingSharedBlockId) {
+              return;
+            }
+            replaceSharedBlockRefs(
+              replacingSharedBlockId,
+              replaceTargetId === '__none__' ? null : replaceTargetId,
+            );
+            setReplacingSharedBlockId(null);
+          }}
+          okText="替换"
+          cancelText="取消"
+          width={480}
+        >
+          {(() => {
+            const block = sharedBlocks.find((item) => item.id === replacingSharedBlockId);
+            if (!block) {
+              return null;
+            }
+            const refGroups = groups
+              .map((group, index) => ({ group, label: `组 ${index + 1}` }))
+              .filter(({ group }) => (group.sharedBlockIds || []).includes(block.id));
+            return (
+              <Space direction="vertical" size={12} style={{ width: '100%' }}>
+                <div>
+                  当前块：<strong>{block.name || '未命名'}</strong>
+                  {refGroups.length > 0
+                    ? `，被 ${refGroups.length} 组引用`
+                    : '，还没有组引用它'}
+                </div>
+                <div>
+                  <div className="shared-block-field-label">替换为</div>
+                  <Select
+                    style={{ width: '100%' }}
+                    value={replaceTargetId}
+                    onChange={setReplaceTargetId}
+                    options={[
+                      { value: '__none__', label: '不引用（从所有组移除这个块）' },
+                      ...sharedBlocks
+                        .filter((item) => item.id !== block.id)
+                        .map((item) => ({
+                          value: item.id,
+                          label: `${item.name || '未命名'}（${
+                            item.position === 'prefix' ? '主体' : '附加'
+                          }）`,
+                        })),
+                    ]}
+                  />
+                </div>
+                {refGroups.length > 0 ? (
+                  <div className="shared-block-field-label">
+                    将影响：{refGroups.map((item) => item.label).join('、')}
+                  </div>
+                ) : null}
+              </Space>
+            );
+          })()}
+        </Modal>
         <div className="group-list">
           {groups.map((group, index) => {
             const tagMap = groupTagMaps[group.id] || {};
@@ -2824,6 +3187,16 @@ export default function DrawPanel({
                     </Tag>
                     <Tag>{group.count} 张</Tag>
                     <Tag>{tagCount} 个标签</Tag>
+                    {(group.sharedBlockIds?.length ?? 0) > 0 ? (
+                      <Tooltip
+                        title={(group.sharedBlockIds || [])
+                          .map((id) => sharedBlocks.find((block) => block.id === id)?.name || '')
+                          .filter(Boolean)
+                          .join(' + ')}
+                      >
+                        <Tag color="orange">引用 {group.sharedBlockIds?.length} 块</Tag>
+                      </Tooltip>
+                    ) : null}
                     {loras.length > 0 ? <Tag color="purple">{loras.length} LoRA</Tag> : null}
                   </div>
                   <Space size={4}>
@@ -2951,60 +3324,90 @@ export default function DrawPanel({
               : ''}
           </div>
         ) : null}
-
-        <div className="draw-settings-summary">
-          <div>
-            <strong>生成设置</strong>
-            <span>
-              {model || '未选模型'} · {width}×{height} · {steps ?? '自动'} 步 · {loras.length} LoRA
-            </span>
-          </div>
-          <Button icon={<SettingOutlined />} onClick={() => setSettingsOpen(true)}>
-            打开设置
-          </Button>
         </div>
-      </div>
+        <div className="panel-box draw-card">
+          <div className="draw-card-head">
+            <span>生成设置</span>
+            <Button
+              size="small"
+              type="link"
+              icon={<SettingOutlined />}
+              onClick={() => setSettingsOpen(true)}
+            >
+              调整参数
+            </Button>
+          </div>
+          <div className="draw-setting-chips">
+            <Tag>{model || '未选模型'}</Tag>
+            <Tag>{width}×{height}</Tag>
+            <Tag>{steps ?? '自动'} 步</Tag>
+            <Tag>CFG {cfg ?? '自动'}</Tag>
+            <Tag>{loras.length} LoRA</Tag>
+          </div>
+        </div>
       </div>
       <div className="result panel-box">
-        <div className="status">{status}</div>
-        <div className="draw-command-bar">
-          <Select
+        <div className="result-toolbar">
+          <Segmented
             size="small"
-            placeholder="应用参数预设"
-            style={{ minWidth: 160 }}
-            value={presetSelected || undefined}
-            options={presets.map((item) => ({ label: item.name, value: item.name }))}
-            onChange={handleApplyPreset}
+            value={batchCompare ? 'compare' : 'single'}
+            options={[
+              { label: '单图预览', value: 'single' },
+              { label: '批次对比', value: 'compare' },
+            ]}
+            onChange={(value) => setBatchCompare(value === 'compare')}
           />
-          <Button size="small" icon={<SaveOutlined />} onClick={() => setPresetModalOpen(true)}>
-            保存参数
-          </Button>
-          <Button
-            size="small"
-            danger
-            icon={<DeleteOutlined />}
-            disabled={!presetSelected}
-            onClick={handleDeletePreset}
-          />
-          <span className="draw-command-bar-sep" />
-          <Button size="small" onClick={() => setClothingSetOpen(true)}>
-            保存服装集
-          </Button>
-          <Button size="small" danger icon={<DeleteOutlined />} onClick={handleClearPrompts}>
-            清空提示词
-          </Button>
+          <div className="draw-command-bar">
+            <Select
+              size="small"
+              placeholder="应用参数预设"
+              style={{ minWidth: 160 }}
+              value={presetSelected || undefined}
+              options={presets.map((item) => ({ label: item.name, value: item.name }))}
+              onChange={handleApplyPreset}
+            />
+            <Button size="small" icon={<SaveOutlined />} onClick={() => setPresetModalOpen(true)}>
+              保存参数
+            </Button>
+            <Button
+              size="small"
+              danger
+              icon={<DeleteOutlined />}
+              disabled={!presetSelected}
+              onClick={handleDeletePreset}
+            />
+            <Dropdown
+              trigger={['click']}
+              menu={{
+                items: [
+                  {
+                    key: 'clothing',
+                    label: '保存服装集',
+                    onClick: () => setClothingSetOpen(true),
+                  },
+                  {
+                    key: 'clear',
+                    label: '清空提示词',
+                    danger: true,
+                    onClick: () => handleClearPrompts(),
+                  },
+                ],
+              }}
+            >
+              <Button size="small" icon={<MoreOutlined />}>
+                更多
+              </Button>
+            </Dropdown>
+          </div>
         </div>
-        <Segmented
-          size="small"
-          value={batchCompare ? 'compare' : 'single'}
-          options={[
-            { label: '单图预览', value: 'single' },
-            { label: '批次对比', value: 'compare' },
-          ]}
-          onChange={(value) => setBatchCompare(value === 'compare')}
-          style={{ marginBottom: 8 }}
-        />
-        {batchCompare && results.length > 0 ? (
+        <div className="status">
+          {status}
+          {results[previewIndex]?.record_id ? (
+            <span className="status-record">
+              record {results[previewIndex].record_id} · 已完成
+            </span>
+          ) : null}
+        </div>        {batchCompare && results.length > 0 ? (
           <div className="batch-compare-grid">
             {results.map((item, index) => (
               <div
@@ -3152,6 +3555,11 @@ export default function DrawPanel({
           </div>
         ) : null}
         <div className="result-footer">
+          <span className="result-footer-meta">
+            {width}×{height}
+            <em>PNG</em>
+            {previewFileSize ? <em>{previewFileSize}</em> : null}
+          </span>
           <Space>
             {results[previewIndex]?.seed != null ? (
               <Button icon={<CopyOutlined />} onClick={() => void copyCurrentSeed()}>
@@ -3159,7 +3567,7 @@ export default function DrawPanel({
               </Button>
             ) : null}
             <Button
-              icon={<PictureOutlined />}
+              icon={<HighlightOutlined />}
               disabled={!results[previewIndex]?.image_url || !results[previewIndex]?.record_id}
               onClick={() => {
                 const result = results[previewIndex];
@@ -3194,18 +3602,43 @@ export default function DrawPanel({
             >
               局部重绘
             </Button>
-            <Button disabled={results.length === 0} onClick={() => void regenerateCurrent(results[previewIndex]?.seed)}>
+            <Button
+              icon={<ReloadOutlined />}
+              disabled={results.length === 0}
+              onClick={() => void regenerateCurrent(results[previewIndex]?.seed)}
+            >
               相同 seed 重绘
             </Button>
-            <Button disabled={results.length === 0} onClick={() => void regenerateCurrent()}>
+            <Button
+              icon={<RedoOutlined />}
+              disabled={results.length === 0}
+              onClick={() => void regenerateCurrent()}
+            >
               重新生成
             </Button>
-            <Button danger icon={<DeleteOutlined />} disabled={results.length === 0} onClick={handleClearResult}>
-              清空结果
-            </Button>
-            <Button onClick={() => window.open(runtimeConfig.services.comfyui.base_url, '_blank')}>
-              打开 ComfyUI 面板
-            </Button>
+            <Dropdown
+              trigger={['click']}
+              menu={{
+                items: [
+                  {
+                    key: 'clear',
+                    label: '清空结果',
+                    icon: <DeleteOutlined />,
+                    danger: true,
+                    disabled: results.length === 0,
+                    onClick: () => handleClearResult(),
+                  },
+                  {
+                    key: 'comfy',
+                    label: '打开 ComfyUI 面板',
+                    onClick: () =>
+                      window.open(runtimeConfig.services.comfyui.base_url, '_blank'),
+                  },
+                ],
+              }}
+            >
+              <Button icon={<MoreOutlined />}>更多</Button>
+            </Dropdown>
           </Space>
         </div>
       </div>
@@ -3228,7 +3661,7 @@ export default function DrawPanel({
             生成设置
           </Button>
           <Button type="primary" loading={generating} onClick={() => void runDraw()}>
-            {generating ? '生成中' : '生成图片'}
+            {generating ? '生成中' : `生成图片 · ${totalRequested} 张`}
           </Button>
           {generating ? (
             <Button danger icon={<StopOutlined />} onClick={() => void stopDraw()}>
@@ -3320,6 +3753,11 @@ export default function DrawPanel({
           onVisualReviewChange={(checked) => {
             setVisualReview(checked);
             void api.post('/settings/visual-review', { enabled: checked }).catch(() => undefined);
+          }}
+          peopleGuard={peopleGuard}
+          onPeopleGuardChange={(checked) => {
+            setPeopleGuard(checked);
+            void api.post('/settings/people-guard', { enabled: checked }).catch(() => undefined);
           }}
           validationText={validationText}
         />

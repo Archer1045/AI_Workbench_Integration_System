@@ -1968,7 +1968,7 @@ export interface CaptionJob {
 export interface TrainingJob {
   job_id: string;
   output_name?: string;
-  status: 'running' | 'done' | 'error' | 'stopped';
+  status: 'running' | 'probing' | 'done' | 'error' | 'stopped';
   log: string;
   error?: string | null;
   converting?: boolean;
@@ -1999,6 +1999,19 @@ export interface TrainingJob {
   epochs?: number;
   save_every?: number;
   max_steps?: number;
+  probe?: {
+    enabled: boolean;
+    steps: number[];
+    done_steps: number[];
+    prompt: string;
+    seed: number;
+    width: number;
+    height: number;
+    gen_steps: number;
+    cfg: number;
+    total_steps: number;
+  };
+  probing_step?: number | null;
 }
 
 export interface TrainingOutput {
@@ -2077,6 +2090,70 @@ export interface PromptSetList {
   items: PromptSet[];
 }
 
+export interface ModelSlotCandidate {
+  path: string;
+  name: string;
+  kind: string;
+  reason: string;
+  size: number;
+  is_net: boolean;
+  usable: boolean;
+}
+
+export interface ModelSlotInfo {
+  label: string;
+  default: string | null;
+  candidates: ModelSlotCandidate[];
+}
+
+export interface ModelSlots {
+  slots: {
+    base: ModelSlotInfo;
+    text_encoder: ModelSlotInfo;
+    vae: ModelSlotInfo;
+  };
+  entries: {
+    path: string;
+    name: string;
+    slot: string;
+    kind: string;
+    reason: string;
+    size: number;
+    is_net: boolean;
+  }[];
+}
+
+export type TagIssueKind = 'normalize' | 'alias' | 'spelling' | 'people_conflict' | 'encoding';
+
+export interface TagIssue {
+  file: string;
+  tag: string;
+  normalized: string;
+  kind: TagIssueKind;
+  suggestion: string;
+  candidates: string[];
+  auto_fixable: boolean;
+}
+
+export interface CrawlPost {
+  id: number;
+  file_url: string;
+  preview_url: string;
+  width: number | null;
+  height: number | null;
+  score: number | null;
+  rating: string | null;
+  tag_string_general: string;
+  tag_string_character: string;
+  tag_string_copyright: string;
+}
+
+export interface CrawlImportResult {
+  imported: { id: string; image: string }[];
+  skipped: string[];
+  failed: { id: string; reason: string }[];
+}
+
 export interface DatasetCheck {
   image_count: number;
   missing_txt: number;
@@ -2087,6 +2164,27 @@ export interface DatasetCheck {
   duplicates: string[][];
   suspicious: string[];
   items: { name: string; width: number; height: number; size_mb: number }[];
+  tag_issues: TagIssue[];
+  tag_issue_counts: Record<TagIssueKind, number>;
+  tag_auto_fixable_total: number;
+}
+
+export interface TrainProbeItem {
+  step: number;
+  prompt: string;
+  seed: number;
+  image: string;
+  image_url: string;
+  created_at: string;
+}
+
+export interface TrainProbes {
+  output_name: string;
+  enabled: boolean;
+  steps: number[];
+  done_steps: number[];
+  probing_step: number | null;
+  items: TrainProbeItem[];
 }
 
 export interface DrawImageRecord {
