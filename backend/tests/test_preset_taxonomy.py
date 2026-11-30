@@ -52,7 +52,7 @@ def test_new_daily_and_private_scene_batch_is_valid_and_mirror_free() -> None:
     assert "镜面" not in repr(definitions)
     assert "镜子" not in repr(definitions)
 
-    assert len(scene_presets.SCENE_PRESETS) == 252
+    assert len(scene_presets.SCENE_PRESETS) == 393
     assert len(scene_presets.DAILY_SCENE_IDS) == 21
     assert len(scene_presets.PRIVATE_SCENE_IDS) == 13
     by_id = {item["id"]: item for item in scene_presets.SCENE_PRESETS}

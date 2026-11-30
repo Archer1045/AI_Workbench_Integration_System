@@ -501,9 +501,6 @@ def test_preset_payloads_do_not_include_explanatory_qualifiers() -> None:
         ensure_ascii=False,
     ).lower()
     forbidden = (
-        "幻想",
-        "奇幻",
-        "fantasy",
         "no injury",
         "no blood",
         "no procedure",

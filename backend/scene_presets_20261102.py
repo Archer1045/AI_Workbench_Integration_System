@@ -341,12 +341,10 @@ SCENE_PRESET_DEFINITIONS = (
         "equipment": ["家具", "水景", "灯光"], "camera": "中景", "lighting": "柔光",
         "draw_prompt": (
             "an empty private warm-lit bath suite with a single bathtub, folded towels on a rack "
-            "and soft steam, plain tiled wall behind, no people, "
-            "no mirror, no reflective surface, no glass panel, no window reflection, no water reflection"
+            "and soft steam, plain tiled wall behind, no people"
         ),
         "negative_prompt": (
-            "mirror, reflection, reflective surface, glass panel, mirrored wall, "
-            "multiple rooms, duplicated bathtub"
+            "multiple rooms, duplicated bathtub, duplicated fixtures"
         ),
     },
     {
