@@ -21,6 +21,9 @@ from fastapi import APIRouter, Body, Header, HTTPException, Query, Response
 
 import config
 import database
+import model_registry
+import render_import
+import tag_hygiene
 import task_state
 import task_registry
 import task_resources
@@ -30,6 +33,7 @@ router = APIRouter()
 
 DATASET_DIR = config.DATASET_DIR
 TAG_BACKUP_DIR = config.TAG_BACKUP_DIR
+TAG_DB_PATH = config.TAG_DB_PATH
 LOG_DIR = config.LOG_DIR
 WORK_DIR = LOG_DIR / "caption_work"
 KOYA_PY = config.KOYA_PY
@@ -39,6 +43,9 @@ WD14_DEFAULT_REPO = config.WD14_DEFAULT_REPO
 OLLAMA_BASE = config.OLLAMA_BASE
 VLM_MODEL = config.VLM_MODEL
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+# 训练中测试和对比页出图统一带 turbo LoRA：缺少它画面会发白、对比度低、
+# 角色特征不稳（与 draw 路由的 _ensure_turbo_lora 保持同一个常量）。
+TURBO_LORA_STEM = "anima-turbo-lora-v0.2"
 def _env_seconds(name: str, default: int, minimum: int = 0) -> int:
     try:
         return max(minimum, int(os.environ.get(name, str(default))))
@@ -177,6 +184,232 @@ MERGE_SCRIPT = config.MERGE_SCRIPT
 TRAIN_OPTIMIZERS = {"AdamW8bit", "AdamW", "Lion", "Prodigy"}
 TRAIN_LR_SCHEDULERS = {"constant", "constant_with_warmup", "cosine", "cosine_with_restarts", "linear"}
 TRAIN_MIXED_PRECISIONS = {"bf16", "fp16", "no"}
+PROBES_ROOT = config.LORA_TRAINING_ROOT / "probes"
+
+
+def _probe_state(job: dict) -> dict | None:
+    """返回训练中测试配置；未开启时返回 None。"""
+    probe = job.get("probe")
+    return probe if isinstance(probe, dict) and probe.get("enabled") else None
+
+
+def _probe_dir(output_name: str) -> Path:
+    return PROBES_ROOT / (output_name or "unknown")
+
+
+def _load_probe_items(output_name: str) -> list[dict]:
+    path = _probe_dir(output_name) / "probes.json"
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return data if isinstance(data, list) else []
+
+
+def _save_probe_items(output_name: str, items: list[dict]) -> None:
+    directory = _probe_dir(output_name)
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "probes.json").write_text(
+        json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+
+def _probe_target(job: dict) -> tuple[int, int] | None:
+    """返回下一个待出图的 (步数, 总步数)；没有剩余节点返回 None。"""
+    probe = _probe_state(job)
+    if not probe:
+        return None
+    try:
+        total = int(probe.get("total_steps") or 0)
+        done = {int(step) for step in probe.get("done_steps") or []}
+        steps = sorted({int(step) for step in probe.get("steps") or []})
+    except (TypeError, ValueError):
+        return None
+    if total <= 0:
+        return None
+    for step in steps:
+        if step not in done and 0 < step < total:
+            return step, total
+    return None
+
+
+def _with_max_steps(command: list[str], max_steps: int) -> list[str]:
+    """替换 --max_train_steps，用于训练中测试的分段续训。
+
+    kohya 的 train_network.py 只要传了 --max_train_epochs 就会按轮次重算总步数，
+    把 --max_train_steps 覆盖掉，所以分段命令里必须同时去掉 --max_train_epochs，
+    让总步数只由 --max_train_steps 控制。
+    """
+    result: list[str] = []
+    index = 0
+    while index < len(command):
+        arg = command[index]
+        if arg in ("--max_train_steps", "--max_train_epochs"):
+            index += 2
+            continue
+        result.append(arg)
+        index += 1
+    result += ["--max_train_steps", str(max_steps)]
+    return result
+
+
+def _copy_probe_lora(job: dict, step: int) -> str:
+    """把当前训练产物转成 ComfyUI 格式并复制到 loras 目录，返回文件名。
+
+    目标文件名带步数后缀：ComfyUI 出图时会 mmap 打开 loras 目录里的文件，
+    若复用同一个文件名覆盖写入会撞上 Windows 的文件占用错误（WinError 1224）。
+    """
+    output_name = str(job.get("output_name") or "")
+    if not output_name:
+        raise RuntimeError("训练任务缺少 output_name，无法出图")
+    candidates = [
+        path
+        for path in OUTPUT_DIR.glob(f"{output_name}*.safetensors")
+        if not path.name.endswith("_comfy.safetensors")
+    ]
+    if not candidates:
+        raise RuntimeError(f"找不到训练产物 {output_name}.safetensors")
+    source = max(candidates, key=lambda path: path.stat().st_mtime)
+    comfy_path = _convert_lora_for_comfy(source)
+    target = LORAS_DIR / f"{comfy_path.stem}_s{step:06d}.safetensors"
+    shutil.copy2(comfy_path, target)
+    return target.name
+
+
+def _run_probe(job: dict, step: int) -> dict:
+    """用当前检查点出图，落盘为 step-XXXXXX.png 并返回记录。"""
+    probe = _probe_state(job) or {}
+    output_name = str(job.get("output_name") or "")
+    prompt = str(probe.get("prompt") or "").strip()
+    seed = int(probe.get("seed") or 42)
+    lora_name = _copy_probe_lora(job, step)
+    probe_loras = [lora_name]
+    probe_strengths = {
+        lora_name: {
+            "model": config.DRAW_DEFAULT_LORA_STRENGTH_MODEL,
+            "clip": config.DRAW_DEFAULT_LORA_STRENGTH_CLIP,
+        }
+    }
+    if TURBO_LORA_STEM not in lora_name:
+        probe_loras.append(TURBO_LORA_STEM)
+        probe_strengths[TURBO_LORA_STEM] = {
+            "model": config.DRAW_DEFAULT_LORA_STRENGTH_MODEL,
+            "clip": config.DRAW_DEFAULT_LORA_STRENGTH_CLIP,
+        }
+    directory = _probe_dir(output_name)
+    directory.mkdir(parents=True, exist_ok=True)
+    result = generate(
+        prompt=prompt,
+        negative_prompt="",
+        width=int(probe.get("width") or config.COMPARE_DEFAULT_WIDTH),
+        height=int(probe.get("height") or config.COMPARE_DEFAULT_HEIGHT),
+        steps=int(probe.get("gen_steps") or config.COMPARE_DEFAULT_STEPS),
+        cfg=float(probe.get("cfg") or config.COMPARE_DEFAULT_CFG),
+        loras=probe_loras,
+        lora_strengths=probe_strengths,
+        seed=seed,
+        timeout=600,
+        output_dir=str(directory),
+    )
+    saved = Path(str(result.get("saved_path") or ""))
+    target = directory / f"step-{step:06d}.png"
+    if saved.exists() and saved.resolve() != target.resolve():
+        if target.exists():
+            target.unlink()
+        shutil.move(str(saved), target)
+    return {
+        "step": step,
+        "prompt": prompt,
+        "seed": result.get("seed", seed),
+        "image": target.name,
+        "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+
+def _restart_segment(job: dict, state: Path) -> None:
+    """完成一次 probe 后从检查点启动下一段训练。"""
+    sidecar = _read_train_sidecar(str(job.get("job_id") or "")) or {}
+    base_cmd = [str(item) for item in sidecar.get("cmd") or []]
+    if len(base_cmd) < 2:
+        raise RuntimeError("该任务没有保存续训命令，无法分段续训")
+    probe = _probe_state(job) or {}
+    total = int(probe.get("total_steps") or 0)
+    nxt = _probe_target(job)
+    new_cmd = _resume_command(base_cmd, state)
+    new_cmd = _with_max_steps(new_cmd, nxt[0] if nxt else total)
+    log_path = Path(str(job.get("log_path") or ""))
+    env = os.environ.copy()
+    env.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    env.setdefault("XFORMERS_FORCE_DISABLE_TRITON", "1")
+    with open(log_path, "a", encoding="utf-8") as log_file:
+        log_file.write(
+            f"\n===== 训练中测试：从 {state} 续训到第 {new_cmd[-1]} 步 =====\n"
+        )
+        proc = subprocess.Popen(
+            new_cmd,
+            cwd=str(TRAIN_SCRIPT.parent),
+            env=env,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    job["process"] = proc
+    job["status"] = "running"
+    job["probing_step"] = None
+    job["resumed_from"] = str(state)
+    threading.Thread(
+        target=_watch_train_process,
+        args=(str(job.get("job_id") or ""),),
+        daemon=True,
+        name=f"train-watch-{str(job.get('job_id') or '')[:8]}",
+    ).start()
+    try:
+        database.save_train_job(job)
+    except Exception:
+        pass
+
+
+def _probe_and_resume(job: dict) -> None:
+    """一次 probe：出图、记录，然后从当前检查点续训。"""
+    output_name = str(job.get("output_name") or "")
+    target = _probe_target(job)
+    if target is None:
+        _finalize_train_process(job)
+        return
+    step, _ = target
+    job["status"] = "probing"
+    job["probing_step"] = step
+    try:
+        item = _run_probe(job, step)
+        items = _load_probe_items(output_name)
+        items = [row for row in items if int(row.get("step") or 0) != step] + [item]
+        items.sort(key=lambda row: int(row.get("step") or 0))
+        _save_probe_items(output_name, items)
+        probe = _probe_state(job) or {}
+        probe["done_steps"] = sorted({*[int(x) for x in probe.get("done_steps") or []], step})
+        job["probe"] = probe
+        state = _latest_resume_state(output_name)
+        if state is None:
+            raise RuntimeError("没有找到完整的 *-state 检查点，无法续训")
+        _restart_segment(job, state)
+    except Exception as exc:  # noqa: BLE001
+        # 出图失败不能走正常收尾（返回码 0 会被记成 done），直接落错误终态，
+        # 保留检查点供手动续训。
+        job["status"] = "error"
+        job["error"] = f"训练中测试失败：{exc}"
+        job["probing_step"] = None
+        job["finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        job["registry_finished"] = True
+        job_id = str(job.get("job_id") or "")
+        if job_id:
+            task_registry.finish("train", job_id, "error", job.get("error"))
+        try:
+            database.save_train_job(job)
+        except Exception:
+            pass
 
 
 def _plain_decimal(value: float | int) -> str:
@@ -379,6 +612,97 @@ def replace_dataset_tags(payload: dict = Body(...)) -> dict:
         }
 
 
+@router.post("/api/train/dataset/tags/fix")
+def fix_dataset_tags(payload: dict = Body(default={})) -> dict:
+    """按体检结果批量修复写法归一与别名标签，dry_run 只统计不写文件。"""
+    dry_run = bool(payload.get("dry_run"))
+    raw = payload.get("filenames") or []
+    if raw:
+        targets: list[Path] = []
+        seen: set[str] = set()
+        for item in raw:
+            name = Path(str(item)).name
+            if name in seen or Path(name).suffix.lower() != ".txt":
+                continue
+            seen.add(name)
+            path = DATASET_DIR / name
+            if not path.is_file():
+                raise HTTPException(status_code=404, detail=f"标签文件不存在：{name}")
+            targets.append(path)
+    else:
+        targets = _caption_files()
+
+    hygiene = tag_hygiene.check_dataset(DATASET_DIR, TAG_DB_PATH)
+    mapping: dict[str, str] = {}
+    for issue in hygiene["issues"]:
+        if (
+            issue["kind"] in (tag_hygiene.KIND_NORMALIZE, tag_hygiene.KIND_ALIAS)
+            and issue["auto_fixable"]
+        ):
+            mapping[issue["tag"]] = issue["suggestion"]
+    if not mapping:
+        return {
+            "ok": True,
+            "dry_run": dry_run,
+            "total_files": len(targets),
+            "affected_files": 0,
+            "affected_tags": 0,
+            "files": [],
+            "backup_dir": None,
+        }
+
+    scope = (
+        task_registry.resource_scope(
+            "dataset_write",
+            task_resources.for_kind("dataset_write"),
+            payload={"mapping": len(mapping)},
+        )
+        if not dry_run
+        else nullcontext()
+    )
+    with scope:
+        changed: list[dict] = []
+        pending: list[tuple[Path, str]] = []
+        for path in targets:
+            try:
+                text = path.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            tags = [tag.strip() for tag in text.split(",") if tag.strip()]
+            replaced = [mapping.get(tag, tag) for tag in tags]
+            replaced_count = sum(1 for old, new in zip(tags, replaced) if old != new)
+            if replaced_count == 0:
+                continue
+            # 替换可能产生重复标签，去重并保持首次出现顺序。
+            seen_tags: set[str] = set()
+            unique: list[str] = []
+            for tag in replaced:
+                if not tag or tag in seen_tags:
+                    continue
+                seen_tags.add(tag)
+                unique.append(tag)
+            pending.append((path, ", ".join(unique)))
+            changed.append({"name": path.name, "count": replaced_count})
+
+        backup_dir: Path | None = None
+        if not dry_run and pending:
+            backup_dir = TAG_BACKUP_DIR / f"fix_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            for path, body in pending:
+                shutil.copy2(path, backup_dir / path.name)
+                path.write_text(body, encoding="utf-8")
+
+        return {
+            "ok": True,
+            "dry_run": dry_run,
+            "total_files": len(targets),
+            "affected_files": len(changed),
+            "affected_tags": sum(item["count"] for item in changed),
+            "files": changed,
+            "backup_dir": str(backup_dir) if backup_dir else None,
+        }
+
+
 @router.get("/api/train/dataset-check")
 def dataset_check() -> dict:
     """调用扫描脚本返回数据集质量体检结果。"""
@@ -394,9 +718,48 @@ def dataset_check() -> dict:
     if proc.returncode != 0:
         raise HTTPException(status_code=500, detail=f"扫描失败：{proc.stderr[-500:]}")
     try:
-        return json.loads(proc.stdout)
+        result = json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
         raise HTTPException(status_code=500, detail="扫描结果解析失败") from exc
+    hygiene = tag_hygiene.check_dataset(DATASET_DIR, TAG_DB_PATH)
+    result["tag_issues"] = hygiene["issues"]
+    result["tag_issue_counts"] = hygiene["counts"]
+    result["tag_auto_fixable_total"] = hygiene["auto_fixable_total"]
+    return result
+
+
+@router.post("/api/train/dataset/encoding/fix")
+def fix_dataset_encoding(payload: dict = Body(...)) -> dict:
+    """把 GB18030、BOM 等非 UTF-8 的标注文件转成 UTF-8，转换前备份原文件。"""
+    raw = payload.get("filenames") or []
+    names = [Path(str(item)).name for item in raw]
+    if not names:
+        raise HTTPException(status_code=400, detail="没有指定要转换的标注文件")
+    targets = [DATASET_DIR / name for name in names]
+    missing = [
+        name for name, path in zip(names, targets)
+        if Path(name).suffix.lower() != ".txt" or not path.is_file()
+    ]
+    if missing:
+        raise HTTPException(status_code=404, detail=f"标注文件不存在：{'、'.join(missing)}")
+    backup_dir = TAG_BACKUP_DIR / f"encoding_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+    fixed: list[str] = []
+    skipped: list[str] = []
+    for path in targets:
+        text, encoding = tag_hygiene.read_caption(path)
+        if text is None or encoding is None:
+            skipped.append(path.name)
+            continue
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, backup_dir / path.name)
+        tag_hygiene.fix_caption_encoding(path)
+        fixed.append(path.name)
+    return {
+        "ok": True,
+        "fixed": fixed,
+        "skipped": skipped,
+        "backup_dir": str(backup_dir) if fixed else None,
+    }
 
 
 @router.post("/api/train/open-dataset")
@@ -405,6 +768,49 @@ def open_dataset() -> dict:
     DATASET_DIR.mkdir(parents=True, exist_ok=True)
     subprocess.Popen(["explorer.exe", str(DATASET_DIR)])
     return {"ok": True, "path": str(DATASET_DIR)}
+
+
+@router.post("/api/train/dataset/import-render")
+def import_render_to_dataset(payload: dict = Body(...)) -> dict:
+    """把 Blender 渲染图混入训练集，按批记录并可整批撤出。"""
+    job_id = str(payload.get("job_id") or "").strip()
+    if not job_id:
+        raise HTTPException(status_code=400, detail="缺少渲染任务 id")
+    images = payload.get("images") or []
+    if not isinstance(images, list):
+        raise HTTPException(status_code=400, detail="images 必须是数组")
+    caption = payload.get("caption") or payload.get("caption_tags") or []
+    if isinstance(caption, str):
+        caption = [item.strip() for item in caption.split(",") if item.strip()]
+    if not isinstance(caption, list):
+        raise HTTPException(status_code=400, detail="caption 必须是数组或逗号分隔字符串")
+    try:
+        result = render_import.import_render_images(
+            job_id,
+            [str(name) for name in images],
+            [str(item) for item in caption],
+            str(payload.get("batch_id") or ""),
+            bool(payload.get("dry_run")),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    result["dataset_ratio"] = render_import.dataset_ratio()
+    return result
+
+
+@router.post("/api/train/dataset/import-render/{batch_id}/rollback")
+def rollback_render_batch(batch_id: str) -> dict:
+    """撤出一批渲染图（仅删本模块导入的图与 caption）。"""
+    try:
+        return render_import.rollback_batch(batch_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+
+
+@router.get("/api/train/dataset/import-render/batches")
+def list_render_batches() -> dict:
+    """列出已导入的渲染图批次。"""
+    return {"batches": render_import.list_batches()}
 
 
 def _ollama_available() -> bool:
@@ -779,6 +1185,17 @@ def _watch_train_process(job_id: str) -> None:
     proc = job.get("process")
     if proc is not None:
         proc.wait()
+    if job.get("cancelled"):
+        _finalize_train_process(job)
+        return
+    if (
+        proc is not None
+        and proc.returncode == 0
+        and _probe_state(job)
+        and _probe_target(job) is not None
+    ):
+        _probe_and_resume(job)
+        return
     _finalize_train_process(job)
 
 
@@ -800,6 +1217,16 @@ def _public_train_job(job: dict) -> dict:
     if proc is not None and proc.poll() is not None and not job.get("watch_started"):
         _finalize_train_process(job)
     public = {key: value for key, value in job.items() if key != "process"}
+    # 重启后端后任务从数据库恢复，probe 配置不落库；从 probes.json 反推，保证历史任务仍能查看训练中测试图。
+    if not public.get("probe"):
+        probe_items = _load_probe_items(str(public.get("output_name") or ""))
+        if probe_items:
+            probe_steps = [int(item.get("step") or 0) for item in probe_items]
+            public["probe"] = {
+                "enabled": True,
+                "steps": probe_steps,
+                "done_steps": probe_steps,
+            }
     created = job.get("created_at")
     finished = job.get("finished_at")
     if created and finished:
@@ -1142,6 +1569,54 @@ def check_output_name(output_name: str = Query("", max_length=200)) -> dict:
     }
 
 
+@router.get("/api/train/model-slots")
+def model_slots() -> dict:
+    """返回三个模型槽位的自动识别结果与候选，供界面展示与选择。"""
+    try:
+        return model_registry.slot_summary()
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=500, detail=f"模型扫描失败：{exc}") from exc
+
+
+@router.get("/api/train/probes/{job_id}")
+def training_probes(job_id: str) -> dict:
+    """返回训练中测试的出图记录。"""
+    job = TRAIN_JOBS.get(job_id) or database.get_train_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="job not found")
+    output_name = str(job.get("output_name") or "")
+    items = _load_probe_items(output_name) if output_name else []
+    items = [
+        {
+            **row,
+            "image_url": f"/api/train/probes/{output_name}/image/{row.get('image')}",
+        }
+        for row in items
+    ]
+    probe = _probe_state(job) or {}
+    # 重启后端后 job 的 probe 配置不落库；只要 probes.json 有图，就按已有步数反推。
+    if not probe and items:
+        probe_steps = [int(item.get("step") or 0) for item in items]
+        probe = {"enabled": True, "steps": probe_steps, "done_steps": probe_steps}
+    return {
+        "output_name": output_name,
+        "enabled": bool(probe),
+        "steps": probe.get("steps") or [],
+        "done_steps": probe.get("done_steps") or [],
+        "probing_step": job.get("probing_step"),
+        "items": items,
+    }
+
+
+@router.get("/api/train/probes/{output_name}/image/{filename}")
+def probe_image(output_name: str, filename: str) -> Response:
+    """返回训练中测试生成的图片文件。"""
+    path = _probe_dir(output_name) / Path(filename).name
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="图片不存在")
+    return Response(content=path.read_bytes(), media_type="image/png")
+
+
 @router.post("/api/train/start")
 def start_training(payload: dict = Body(...)) -> dict:
     """按界面配置启动 Anima LoRA 训练。"""
@@ -1162,14 +1637,55 @@ def start_training(payload: dict = Body(...)) -> dict:
                 )
             marker["manual_confirmed_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
             AI_IMPORT_MARKER.write_text(json.dumps(marker, ensure_ascii=False, indent=2), encoding="utf-8")
-    raw_dit = str(payload.get("dit") or "").strip()
     output_name = str(payload.get("output_name") or "").strip()
-    if not raw_dit:
-        raise HTTPException(status_code=400, detail="请选择底模")
-    dit_candidate = Path(raw_dit)
-    dit_path = dit_candidate if dit_candidate.exists() else MODELS_DIR / dit_candidate.name
-    if not dit_path.exists():
-        raise HTTPException(status_code=400, detail="底模路径不存在")
+    slot_dirs = {
+        model_registry.SLOT_BASE: config.MODELS_DIR,
+        model_registry.SLOT_TEXT_ENCODER: config.TEXT_ENCODERS_DIR,
+        model_registry.SLOT_VAE: config.VAE_DIR,
+    }
+    model_slots = payload.get("model_slots") or {}
+    if not isinstance(model_slots, dict):
+        raise HTTPException(status_code=400, detail="model_slots 格式不正确")
+    confirmed_unknown_arch = bool(payload.get("confirmed_unknown_arch", False))
+    slot_paths: dict[str, Path] = {}
+    for slot, slot_dir in slot_dirs.items():
+        raw = str(model_slots.get(slot) or "").strip()
+        if slot == model_registry.SLOT_BASE and not raw:
+            raw = str(payload.get("dit") or "").strip()
+        if raw:
+            candidate = Path(raw)
+            path = candidate if candidate.exists() else slot_dir / candidate.name
+            if not path.exists():
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"{model_registry.SLOT_LABELS[slot]}文件不存在：{raw}",
+                )
+        else:
+            try:
+                path = model_registry.resolve_slot(slot)
+            except FileNotFoundError:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"没有识别到可用的{model_registry.SLOT_LABELS[slot]}文件",
+                ) from None
+        try:
+            header = model_registry.read_safetensors_header(path)
+        except (OSError, ValueError) as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{model_registry.SLOT_LABELS[slot]}文件无法读取：{exc}",
+            ) from exc
+        kind, reason = model_registry.detect_kind(header, expected_slot=slot, path=path)
+        if kind != model_registry.SLOT_TO_KIND[slot] and not confirmed_unknown_arch:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"MODEL_UNKNOWN_ARCH: {model_registry.SLOT_LABELS[slot]} {path.name} "
+                    f"{reason}；请确认后带 confirmed_unknown_arch=true 重试"
+                ),
+            )
+        slot_paths[slot] = path
+    dit_path = slot_paths[model_registry.SLOT_BASE]
     if not _is_net_format(dit_path):
         raise HTTPException(
             status_code=400,
@@ -1189,8 +1705,6 @@ def start_training(payload: dict = Body(...)) -> dict:
         )
     if not TRAIN_SCRIPT.exists() or not ACCELERATE_EXE.exists():
         raise HTTPException(status_code=500, detail="Kohya_SS 训练环境缺失")
-    if not QWEN3_PATH.exists() or not VAE_PATH.exists():
-        raise HTTPException(status_code=500, detail="Qwen3 或 VAE 文件缺失")
     if not _image_files():
         raise HTTPException(status_code=400, detail="数据集没有图片")
 
@@ -1272,6 +1786,39 @@ def start_training(payload: dict = Body(...)) -> dict:
     if cache_latents_to_disk and not cache_latents:
         raise HTTPException(status_code=400, detail="缓存到磁盘前必须先启用 Latents 缓存")
 
+    raw_probe = payload.get("probes")
+    probe_payload = raw_probe if isinstance(raw_probe, dict) else {}
+    probe_enabled = bool(probe_payload.get("enabled"))
+    probe_steps: list[int] = []
+    probe_prompt = ""
+    probe_seed = 42
+    probe_width = int(config.COMPARE_DEFAULT_WIDTH)
+    probe_height = int(config.COMPARE_DEFAULT_HEIGHT)
+    probe_gen_steps = int(config.COMPARE_DEFAULT_STEPS)
+    probe_cfg = float(config.COMPARE_DEFAULT_CFG)
+    if probe_enabled:
+        try:
+            probe_steps = sorted({int(item) for item in (probe_payload.get("steps") or [])})
+            probe_seed = int(probe_payload.get("seed", 42))
+            probe_width = int(probe_payload.get("width", probe_width))
+            probe_height = int(probe_payload.get("height", probe_height))
+            probe_gen_steps = int(probe_payload.get("gen_steps", probe_gen_steps))
+            probe_cfg = float(probe_payload.get("cfg", probe_cfg))
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="训练中测试参数格式不正确") from None
+        probe_prompt = str(probe_payload.get("prompt") or "").strip()
+        if not probe_steps:
+            raise HTTPException(status_code=400, detail="请至少填写一个测试步数")
+        if not probe_prompt:
+            raise HTTPException(status_code=400, detail="开启训练中测试时必须填写测试提示词")
+        if max_steps <= 0:
+            raise HTTPException(status_code=400, detail="开启训练中测试时必须填写最大步数")
+        if any(step <= 0 or step >= max_steps for step in probe_steps):
+            raise HTTPException(
+                status_code=400,
+                detail=f"测试步数必须在 1 到 {max_steps - 1} 之间",
+            )
+
     TRAIN_DATASET_CONFIG.write_text(
         _dataset_config_text(
             resolution=resolution,
@@ -1298,9 +1845,9 @@ def start_training(payload: dict = Body(...)) -> dict:
         "--pretrained_model_name_or_path",
         str(dit_path),
         "--qwen3",
-        str(QWEN3_PATH),
+        str(slot_paths[model_registry.SLOT_TEXT_ENCODER]),
         "--vae",
-        str(VAE_PATH),
+        str(slot_paths[model_registry.SLOT_VAE]),
         "--dataset_config",
         str(TRAIN_DATASET_CONFIG),
         "--output_dir",
@@ -1359,6 +1906,10 @@ def start_training(payload: dict = Body(...)) -> dict:
     # 初始化失败（WinError 1114）而让主进程永久等待。0 worker 在当前数据量下
     # 速度几乎无损失（实测约 3.5s/step），稳定性优先。
     cmd += ["--max_data_loader_n_workers", "0"]
+    original_cmd = list(cmd)
+    if probe_enabled:
+        # 首段只跑到第一个测试步；到点正常退出后出图，再从 state 续训到下一个测试步。
+        cmd = _with_max_steps(cmd, probe_steps[0])
     job = {
         "job_id": job_id,
         "output_name": output_name,
@@ -1383,6 +1934,18 @@ def start_training(payload: dict = Body(...)) -> dict:
         "epochs": epochs,
         "save_every": save_every,
         "max_steps": max_steps,
+        "probe": {
+            "enabled": probe_enabled,
+            "steps": probe_steps,
+            "done_steps": [],
+            "prompt": probe_prompt,
+            "seed": probe_seed,
+            "width": probe_width,
+            "height": probe_height,
+            "gen_steps": probe_gen_steps,
+            "cfg": probe_cfg,
+            "total_steps": max_steps,
+        },
 
         "optimizer_type": optimizer_type,
 
@@ -1420,7 +1983,7 @@ def start_training(payload: dict = Body(...)) -> dict:
     try:
         _write_train_sidecar(
             job_id,
-            cmd=cmd,
+            cmd=original_cmd,
             output_name=output_name,
             auto_convert=bool(payload.get("auto_convert", False)),
             cwd=str(TRAIN_SCRIPT.parent),
@@ -2050,6 +2613,8 @@ def _run_compare(job_id: str) -> None:
                 if job.get("skip_turbo_duplicate", True) and "turbo" in name.lower():
                     combo = [c for c in combo if "turbo" not in c.lower()]
                 loras = combo + [name]
+                if not any(TURBO_LORA_STEM in str(item) for item in loras):
+                    loras.append(TURBO_LORA_STEM)
                 strengths: dict[str, dict[str, float]] = {}
                 for combo_name in combo:
                     strengths[combo_name] = job.get("combo_strengths", {}).get(
@@ -2063,6 +2628,11 @@ def _run_compare(job_id: str) -> None:
                     "model": config.DRAW_DEFAULT_LORA_STRENGTH_MODEL,
                     "clip": config.DRAW_DEFAULT_LORA_STRENGTH_CLIP,
                 }
+                if TURBO_LORA_STEM in loras:
+                    strengths[TURBO_LORA_STEM] = {
+                        "model": config.DRAW_DEFAULT_LORA_STRENGTH_MODEL,
+                        "clip": config.DRAW_DEFAULT_LORA_STRENGTH_CLIP,
+                    }
                 result = generate(
                     prompt=job["prompt"],
                     negative_prompt=job["negative_prompt"],

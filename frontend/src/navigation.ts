@@ -20,7 +20,9 @@ export const NAV_GROUPS: NavGroup[] = [
     items: [
       { key: 'draw', label: 'AI 绘画' },
       { key: 'video', label: 'AI 动画' },
-      { key: 'train', label: 'LoRA 训练' },
+      { key: 'trainRun', label: '训练台' },
+      { key: 'trainData', label: '训练数据' },
+      { key: 'trainCompare', label: '训练对比' },
     ],
   },
   {

@@ -1,10 +1,10 @@
 // LoRA 训练工作区：数据集管理 + 批量打标 + 训练配置与产物
 import { Line } from '@ant-design/charts';
-import { EditOutlined, ExperimentOutlined, FolderOpenOutlined, InfoCircleOutlined, LeftOutlined, PlayCircleOutlined, ReloadOutlined, RightOutlined, SearchOutlined, StarFilled, StarOutlined, StopOutlined } from '@ant-design/icons';
+import { CloudDownloadOutlined, EditOutlined, ExperimentOutlined, FolderOpenOutlined, InfoCircleOutlined, LeftOutlined, PlayCircleOutlined, ReloadOutlined, RightOutlined, SearchOutlined, StarFilled, StarOutlined, StopOutlined } from '@ant-design/icons';
 import { Button, Checkbox, Collapse, Image, Input, InputNumber, message, Modal, Pagination, Popconfirm, Progress, Radio, Segmented, Select, Space, Table, Tag, Tooltip } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useEffect, useRef, useState } from 'react';
-import { api, type CaptionJob, type CompareJob, type DatasetCheck, type DatasetInfo, type DatasetReviewJob, type DatasetReviewResult, type DatasetTagReplaceResult, type LoraItem, type MergeJob, type ModelItem, type TrainingJob, type TrainingOutput } from '../api';
+import { api, type CaptionJob, type CompareJob, type CrawlImportResult, type CrawlPost, type DatasetCheck, type DatasetInfo, type DatasetReviewJob, type DatasetReviewResult, type DatasetTagReplaceResult, type LoraItem, type MergeJob, type ModelItem, type ModelSlots, type TagIssue, type TagIssueKind, type TrainingJob, type TrainingOutput, type TrainProbeItem, type TrainProbes } from '../api';
 import {
   captionIdempotencyKey,
   clearCaptionIdempotencyKey,
@@ -28,140 +28,36 @@ import {
   toggleFavoriteName,
   type TrainingOutputKind,
 } from '../trainOutputTools';
+import CompareEllipsis from './train/CompareEllipsis';
+import {
+  clearCompareLast,
+  clearCompareTask,
+  loadCompareLast,
+  loadCompareTask,
+  loadStoredStringArray,
+  loadStoredStringMatrix,
+  RECENT_COMPARE_COMBOS_KEY,
+  saveCompareLast,
+  saveCompareTask,
+  saveStoredValue,
+} from './train/compareStorage';
 
-const COMPARE_TASK_KEY = 'rider-studio:compare-task-v1';
-const COMPARE_LAST_KEY = 'rider-studio:compare-last-v1';
 const OUTPUT_FAVORITES_KEY = 'rider-studio:train-output-favorites-v1';
-const RECENT_COMPARE_COMBOS_KEY = 'rider-studio:train-recent-compares-v1';
 const TRAIN_OUTPUT_PAGE_SIZE = 20;
+const TAG_ISSUE_KIND_LABELS: Record<TagIssueKind, string> = {
+  normalize: '写法不统一',
+  alias: '别名',
+  spelling: '疑似拼错',
+  people_conflict: '人数矛盾',
+  encoding: '编码问题',
+};
+const VRAM_PRESETS: { label: string; resolution: number; batchSize: number; gradientAccumulation: number }[] = [
+  { label: '8GB（768 / Batch 1 / 累积 16）', resolution: 768, batchSize: 1, gradientAccumulation: 16 },
+  { label: '12GB（832 / Batch 1 / 累积 24）', resolution: 832, batchSize: 1, gradientAccumulation: 24 },
+  { label: '16GB（1024 / Batch 1 / 累积 32）', resolution: 1024, batchSize: 1, gradientAccumulation: 32 },
+  { label: '24GB+（1024 / Batch 2 / 累积 32）', resolution: 1024, batchSize: 2, gradientAccumulation: 32 },
+];
 const savedTrainState = loadTrainState();
-
-function loadStoredStringArray(key: string): string[] {
-  try {
-    const parsed = JSON.parse(localStorage.getItem(key) || '[]') as unknown;
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter((item): item is string => typeof item === 'string');
-  } catch {
-    return [];
-  }
-}
-
-function loadStoredStringMatrix(key: string): string[][] {
-  try {
-    const parsed = JSON.parse(localStorage.getItem(key) || '[]') as unknown;
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter((combo): combo is string[] => Array.isArray(combo))
-      .map((combo) => combo.filter((item): item is string => typeof item === 'string'))
-      .filter((combo) => combo.length > 0)
-      .slice(0, 5);
-  } catch {
-    return [];
-  }
-}
-
-function saveStoredValue(key: string, value: unknown): void {
-  try {
-    localStorage.setItem(key, JSON.stringify(value));
-  } catch {
-    // 隐私模式或存储满时静默失败
-  }
-}
-
-function saveCompareTask(jobId: string): void {
-  try {
-    localStorage.setItem(COMPARE_TASK_KEY, JSON.stringify({ jobId }));
-  } catch {
-    // 忽略存储失败
-  }
-}
-
-function loadCompareTask(): string {
-  try {
-    const raw = localStorage.getItem(COMPARE_TASK_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as { jobId?: string };
-      if (parsed?.jobId) return parsed.jobId;
-    }
-  } catch {
-    // 忽略解析失败
-  }
-  return '';
-}
-
-function clearCompareTask(): void {
-  try {
-    localStorage.removeItem(COMPARE_TASK_KEY);
-  } catch {
-    // 忽略存储失败
-  }
-}
-
-function saveCompareLast(job: CompareJob): void {
-  try {
-    localStorage.setItem(
-      COMPARE_LAST_KEY,
-      JSON.stringify({
-        v: 1,
-        job_id: job.job_id,
-        status: job.status,
-        total: job.total,
-        done: job.done,
-        results: job.results || [],
-        error: job.error ?? null,
-      }),
-    );
-  } catch {
-    // 忽略存储失败
-  }
-}
-
-function loadCompareLast(): CompareJob | null {
-  try {
-    const raw = localStorage.getItem(COMPARE_LAST_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<CompareJob> & { v?: number };
-    if (parsed?.v !== 1 || !Array.isArray(parsed.results)) return null;
-    return {
-      job_id: parsed.job_id || '',
-      status:
-        parsed.status === 'error' || parsed.status === 'stopped' ? parsed.status : ('done' as const),
-      total: Number(parsed.total) || 0,
-      done: Number(parsed.done) || 0,
-      results: parsed.results,
-      error: parsed.error ?? null,
-    };
-  } catch {
-    return null;
-  }
-}
-
-function clearCompareLast(): void {
-  try {
-    localStorage.removeItem(COMPARE_LAST_KEY);
-  } catch {
-    // 忽略存储失败
-  }
-}
-
-function CompareEllipsis({ text, color }: { text: string; color?: string }) {
-  return (
-    <Tooltip title={text}>
-      <span
-        style={{
-          display: 'block',
-          overflow: 'hidden',
-          textOverflow: 'ellipsis',
-          whiteSpace: 'nowrap',
-          fontSize: 12,
-          color: color || '#374151',
-        }}
-      >
-        {text}
-      </span>
-    </Tooltip>
-  );
-}
 
 function formatDuration(seconds?: number): string {
   if (!seconds) return '';
@@ -303,6 +199,12 @@ export default function TrainPanel() {
   const [starting, setStarting] = useState(false);
 
   const [models, setModels] = useState<ModelItem[]>([]);
+  const [modelSlots, setModelSlots] = useState<ModelSlots | null>(null);
+  const [textEncoderPath, setTextEncoderPath] = useState('');
+  const [vaePath, setVaePath] = useState('');
+  const [unknownArchOpen, setUnknownArchOpen] = useState(false);
+  const [unknownArchDetail, setUnknownArchDetail] = useState('');
+  const unknownArchConfirmRef = useRef(false);
   const [dit, setDit] = useState(savedTrainState.dit);
   const [outputName, setOutputName] = useState(savedTrainState.outputName);
   const [resolution, setResolution] = useState(savedTrainState.resolution);
@@ -319,12 +221,28 @@ export default function TrainPanel() {
   const [lrScheduler, setLrScheduler] = useState(savedTrainState.lrScheduler);
   const [mixedPrecision, setMixedPrecision] = useState(savedTrainState.mixedPrecision);
   const [gradientAccumulation, setGradientAccumulation] = useState(savedTrainState.gradientAccumulation);
+  const [vramPreset, setVramPreset] = useState<string | null>(null);
+  const [crawlOpen, setCrawlOpen] = useState(false);
+  const [crawlTags, setCrawlTags] = useState('');
+  const [crawlLimit, setCrawlLimit] = useState(20);
+  const [crawlScore, setCrawlScore] = useState<number | null>(10);
+  const [crawlRating, setCrawlRating] = useState('');
+  const [crawlPosts, setCrawlPosts] = useState<CrawlPost[]>([]);
+  const [crawlSelected, setCrawlSelected] = useState<number[]>([]);
+  const [crawlLoading, setCrawlLoading] = useState(false);
+  const [crawlImporting, setCrawlImporting] = useState(false);
+  const [crawlResult, setCrawlResult] = useState<CrawlImportResult | null>(null);
   const [warmupSteps, setWarmupSteps] = useState(savedTrainState.warmupSteps);
   const [discreteFlowShift, setDiscreteFlowShift] = useState(savedTrainState.discreteFlowShift);
   const [gradientCheckpointing, setGradientCheckpointing] = useState(savedTrainState.gradientCheckpointing);
   const [cacheLatents, setCacheLatents] = useState(savedTrainState.cacheLatents);
   const [cacheLatentsToDisk, setCacheLatentsToDisk] = useState(savedTrainState.cacheLatentsToDisk);
   const [saveState, setSaveState] = useState(savedTrainState.saveState);
+  const [probeEnabled, setProbeEnabled] = useState(false);
+  const [probeStepsText, setProbeStepsText] = useState('');
+  const [probePrompt, setProbePrompt] = useState('');
+  const [probeSeed, setProbeSeed] = useState(42);
+  const [probeItems, setProbeItems] = useState<TrainProbeItem[]>([]);
   const [shuffleCaption, setShuffleCaption] = useState(savedTrainState.shuffleCaption);
   const [keepTokens, setKeepTokens] = useState(savedTrainState.keepTokens);
   const [bucketMinReso, setBucketMinReso] = useState(savedTrainState.bucketMinReso);
@@ -409,6 +327,7 @@ export default function TrainPanel() {
   const [checkOpen, setCheckOpen] = useState(false);
   const [checkData, setCheckData] = useState<DatasetCheck | null>(null);
   const [checkLoading, setCheckLoading] = useState(false);
+  const [checkFixingKey, setCheckFixingKey] = useState<string | null>(null);
   const [tagEditOpen, setTagEditOpen] = useState(false);
   const [tagFrom, setTagFrom] = useState('');
   const [tagTo, setTagTo] = useState('');
@@ -476,6 +395,30 @@ export default function TrainPanel() {
   };
 
   useEffect(() => {
+    if (!trainJobId) {
+      setProbeItems([]);
+      return;
+    }
+    let disposed = false;
+    const load = () => {
+      api
+        .get<TrainProbes>(`/train/probes/${trainJobId}`)
+        .then((res) => {
+          if (!disposed) {
+            setProbeItems(res.data.items || []);
+          }
+        })
+        .catch(() => undefined);
+    };
+    load();
+    const timer = window.setInterval(load, 5000);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+    };
+  }, [trainJobId]);
+
+  useEffect(() => {
     loadDataset();
     loadOutputs();
     loadLoras();
@@ -513,6 +456,14 @@ export default function TrainPanel() {
         setDit((current) => current || preferred?.name || res.data.default || '');
       })
       .catch(() => setModels([]));
+    api
+      .get<ModelSlots>('/train/model-slots')
+      .then((res) => {
+        setModelSlots(res.data);
+        setTextEncoderPath((current) => current || res.data.slots.text_encoder.default || '');
+        setVaePath((current) => current || res.data.slots.vae.default || '');
+      })
+      .catch(() => setModelSlots(null));
   }, []);
 
   useEffect(() => {
@@ -836,6 +787,57 @@ export default function TrainPanel() {
     }
   };
 
+  const handleCrawlPreview = async () => {
+    const tags = crawlTags.trim();
+    if (!tags) {
+      message.warning('请先填写 Danbooru 标签');
+      return;
+    }
+    setCrawlLoading(true);
+    setCrawlResult(null);
+    try {
+      const { data } = await api.post<{ task_id: string; count: number; posts: CrawlPost[] }>(
+        '/train/crawl/preview',
+        {
+          tags,
+          limit: crawlLimit,
+          page: 1,
+          score: crawlScore ? String(crawlScore) : '',
+          rating: crawlRating,
+        },
+      );
+      setCrawlPosts(data.posts);
+      setCrawlSelected(data.posts.map((post) => post.id));
+      if (!data.count) message.info('没有匹配的图，换个标签试试');
+    } catch (e: unknown) {
+      const detail = (e as { response?: { data?: { detail?: string } } }).response?.data?.detail;
+      message.error(detail || '抓图预览失败');
+    } finally {
+      setCrawlLoading(false);
+    }
+  };
+
+  const handleCrawlImport = async () => {
+    const posts = crawlPosts.filter((post) => crawlSelected.includes(post.id));
+    if (!posts.length) {
+      message.warning('先勾选要导入的图');
+      return;
+    }
+    setCrawlImporting(true);
+    try {
+      const { data } = await api.post<CrawlImportResult>('/train/crawl/import', { posts });
+      setCrawlResult(data);
+      message.success(
+        `已导入 ${data.imported.length} 张，跳过 ${data.skipped.length} 张，失败 ${data.failed.length} 张`,
+      );
+    } catch (e: unknown) {
+      const detail = (e as { response?: { data?: { detail?: string } } }).response?.data?.detail;
+      message.error(detail || '导入失败');
+    } finally {
+      setCrawlImporting(false);
+    }
+  };
+
   const handleTagPreview = async () => {
     const from = tagFrom.trim();
     if (!from) {
@@ -883,6 +885,96 @@ export default function TrainPanel() {
       setTagApplying(false);
     }
   };
+
+  const refreshCheck = async () => {
+    const { data } = await api.get<DatasetCheck>('/train/dataset-check');
+    setCheckData(data);
+  };
+
+  const handleFixIssue = async (issue: TagIssue) => {
+    const key = `${issue.file}|${issue.tag}|${issue.kind}`;
+    setCheckFixingKey(key);
+    try {
+      if (issue.kind === 'encoding') {
+        await api.post('/train/dataset/encoding/fix', { filenames: [issue.file] });
+      } else {
+        await api.post<DatasetTagReplaceResult>('/train/dataset/tags/replace', {
+          from_tag: issue.tag,
+          to_tag: issue.suggestion,
+          filenames: [issue.file],
+          dry_run: false,
+        });
+      }
+      message.success('已修复');
+      await refreshCheck();
+      loadDataset();
+    } catch (e: unknown) {
+      const detail = (e as { response?: { data?: { detail?: string } } }).response?.data?.detail;
+      message.error(detail || '修复失败');
+    } finally {
+      setCheckFixingKey(null);
+    }
+  };
+
+  const handleFixAll = () => {
+    if (!checkData || checkData.tag_auto_fixable_total === 0) return;
+    Modal.confirm({
+      title: '批量修复可一键修复的标签？',
+      content: `将修复 ${checkData.tag_auto_fixable_total} 条写法不统一和别名标签，改动前自动备份到 tag_backups。`,
+      okText: '开始修复',
+      cancelText: '取消',
+      onOk: async () => {
+        setCheckFixingKey('__all__');
+        try {
+          const { data } = await api.post<{ affected_files: number; affected_tags: number }>('/train/dataset/tags/fix', {});
+          message.success(`已修复 ${data.affected_files} 个文件、${data.affected_tags} 个标签`);
+          await refreshCheck();
+          loadDataset();
+        } catch (e: unknown) {
+          const detail = (e as { response?: { data?: { detail?: string } } }).response?.data?.detail;
+          message.error(detail || '批量修复失败');
+        } finally {
+          setCheckFixingKey(null);
+        }
+      },
+    });
+  };
+
+  const tagIssueColumns: ColumnsType<TagIssue> = [
+    { title: '文件', dataIndex: 'file', width: 170, ellipsis: true },
+    { title: '标签', dataIndex: 'tag', width: 150, ellipsis: true },
+    {
+      title: '类型',
+      dataIndex: 'kind',
+      width: 90,
+      render: (kind: TagIssueKind) => TAG_ISSUE_KIND_LABELS[kind],
+    },
+    {
+      title: '建议',
+      dataIndex: 'suggestion',
+      render: (_: string, issue: TagIssue) => {
+        if (issue.kind === 'spelling') return `是否想改为：${issue.candidates.join(' / ')}`;
+        if (issue.kind === 'people_conflict') return issue.tag;
+        return issue.suggestion;
+      },
+    },
+    {
+      title: '操作',
+      width: 80,
+      render: (_: unknown, issue: TagIssue) =>
+        issue.auto_fixable ? (
+          <Button
+            size="small"
+            loading={checkFixingKey === `${issue.file}|${issue.tag}|${issue.kind}`}
+            onClick={() => handleFixIssue(issue)}
+          >
+            修
+          </Button>
+        ) : (
+          <span>需手动</span>
+        ),
+    },
+  ];
 
   // 训练产物同名检查：表单默认沿用上次的 LoRA 名称，提前提示会覆盖哪些已有产物
   useEffect(() => {
@@ -1038,6 +1130,17 @@ export default function TrainPanel() {
     else if (tier === 'style') setLearningRate(0.00005);
   };
 
+  const applyVramPreset = (label: string | null) => {
+    setVramPreset(label);
+    if (!label) return;
+    const preset = VRAM_PRESETS.find((item) => item.label === label);
+    if (!preset) return;
+    setResolution(preset.resolution);
+    setTrainBatchSize(preset.batchSize);
+    setGradientAccumulation(preset.gradientAccumulation);
+    message.info(`已套用 ${label} 预设，可再手动微调`);
+  };
+
   const runStartTraining = async (manualConfirmed: boolean, overwriteOutput: boolean) => {
     setTrainStarting(true);
     try {
@@ -1071,8 +1174,20 @@ export default function TrainPanel() {
         bucket_reso_steps: bucketResoSteps,
         manual_confirmed: manualConfirmed,
         overwrite_output: overwriteOutput,
+        model_slots: { base: dit, text_encoder: textEncoderPath, vae: vaePath },
+        confirmed_unknown_arch: unknownArchConfirmRef.current,
+        probes: {
+          enabled: probeEnabled,
+          steps: probeStepsText
+            .split(/[,，\s]+/)
+            .map((item) => Number(item))
+            .filter((item) => Number.isFinite(item) && item > 0),
+          prompt: probePrompt.trim(),
+          seed: probeSeed,
+        },
       });
       overwriteOutputRef.current = false;
+      unknownArchConfirmRef.current = false;
       setTrainJobId(data.job_id);
       setTrainJob({ job_id: data.job_id, output_name: outputName.trim(), status: 'running', log: '', error: null, converting: false });
     } catch (e: unknown) {
@@ -1082,6 +1197,9 @@ export default function TrainPanel() {
         message.warning('数据集包含 AI 绘画产物，请确认图片质量后继续');
       } else if (detail && detail.includes('OUTPUT_NAME_CONFLICT')) {
         setNameConflictOpen(true);
+      } else if (detail && detail.includes('MODEL_UNKNOWN_ARCH')) {
+        setUnknownArchDetail(detail);
+        setUnknownArchOpen(true);
       } else {
         message.error(detail || '训练启动失败');
       }
@@ -1102,6 +1220,24 @@ export default function TrainPanel() {
     if (!overwriteOutputRef.current && nameConflicts.length > 0) {
       setNameConflictOpen(true);
       return;
+    }
+    if (probeEnabled) {
+      const probeSteps = probeStepsText
+        .split(/[,，\s]+/)
+        .map((item) => Number(item))
+        .filter((item) => Number.isFinite(item) && item > 0);
+      if (!probeSteps.length) {
+        message.error('请填写训练中测试的步数');
+        return;
+      }
+      if (!probePrompt.trim()) {
+        message.error('请填写训练中测试的提示词');
+        return;
+      }
+      if (!maxSteps) {
+        message.error('开启训练中测试前请先填写最大步数');
+        return;
+      }
     }
     await runStartTraining(false, overwriteOutputRef.current);
   };
@@ -1639,6 +1775,11 @@ export default function TrainPanel() {
               签名扫描
             </Button>
           </Tooltip>
+          <Tooltip title="按标签从 Danbooru 抓取训练图；需要 Edge 已登录 Danbooru 并开好代理。">
+            <Button icon={<CloudDownloadOutlined />} onClick={() => setCrawlOpen(true)}>
+              Danbooru 抓图
+            </Button>
+          </Tooltip>
         </div>
         {reviewJob && reviewJob.results.length > 0 ? (
           <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -1812,6 +1953,42 @@ export default function TrainPanel() {
           </div>
           <div className="train-field">
             <span className="setting-label">
+              文本编码器{' '}
+              <Tooltip title="Anima 训练需要 Qwen3 文本编码器；默认按张量结构自动识别，可手动改选。">
+                <InfoCircleOutlined style={{ color: '#6b7280' }} />
+              </Tooltip>
+            </span>
+            <Select
+              style={{ width: '100%' }}
+              value={textEncoderPath}
+              placeholder="未识别到文本编码器"
+              options={(modelSlots?.slots.text_encoder.candidates || []).map((item) => ({
+                label: `${item.name}${item.usable ? '' : '（类型不匹配）'}`,
+                value: item.path,
+              }))}
+              onChange={setTextEncoderPath}
+            />
+          </div>
+          <div className="train-field">
+            <span className="setting-label">
+              VAE{' '}
+              <Tooltip title="Anima 训练需要 Qwen Image VAE；默认按张量结构自动识别，可手动改选。">
+                <InfoCircleOutlined style={{ color: '#6b7280' }} />
+              </Tooltip>
+            </span>
+            <Select
+              style={{ width: '100%' }}
+              value={vaePath}
+              placeholder="未识别到 VAE"
+              options={(modelSlots?.slots.vae.candidates || []).map((item) => ({
+                label: `${item.name}${item.usable ? '' : '（类型不匹配）'}`,
+                value: item.path,
+              }))}
+              onChange={setVaePath}
+            />
+          </div>
+          <div className="train-field">
+            <span className="setting-label">
               LoRA 名称{' '}
               <Tooltip title="训练产物的文件名，建议使用英文小写和下划线，例如 my_character_lora。会保存到 output 目录；与已有产物同名会在训练结束时覆盖它们。">
                 <InfoCircleOutlined style={{ color: '#6b7280' }} />
@@ -1908,6 +2085,22 @@ export default function TrainPanel() {
             <Checkbox checked={autoConvert} onChange={(e) => setAutoConvert(e.target.checked)}>
               训练完成后自动转换格式
             </Checkbox>
+          </div>
+          <div className="train-field">
+            <span className="setting-label">
+              显存预设{' '}
+              <Tooltip title="按显卡显存快速套用分辨率、Batch 与梯度累积；套用后仍可手动微调。">
+                <InfoCircleOutlined style={{ color: '#6b7280' }} />
+              </Tooltip>
+            </span>
+            <Select
+              allowClear
+              placeholder="按显存快速套用"
+              value={vramPreset}
+              onChange={(value) => applyVramPreset(value ?? null)}
+              options={VRAM_PRESETS.map((item) => ({ label: item.label, value: item.label }))}
+              style={{ width: '100%' }}
+            />
           </div>
           <div className="train-field">
             <span className="setting-label">
@@ -2018,8 +2211,25 @@ export default function TrainPanel() {
               <Checkbox checked={cacheLatents} onChange={(e) => { setCacheLatents(e.target.checked); if (!e.target.checked) setCacheLatentsToDisk(false); }}>缓存 Latents</Checkbox>
               <Checkbox checked={saveState} onChange={(e) => setSaveState(e.target.checked)}>保存训练状态（可凭 *-state 精确续训）</Checkbox>
               <Checkbox checked={cacheLatentsToDisk} disabled={!cacheLatents} onChange={(e) => setCacheLatentsToDisk(e.target.checked)}>缓存到磁盘</Checkbox>
+              <Checkbox checked={probeEnabled} onChange={(e) => setProbeEnabled(e.target.checked)}>训练中测试</Checkbox>
             </Space>
           </div>
+          {probeEnabled ? (
+            <>
+              <div className="train-field">
+                <span className="setting-label">测试步数</span>
+                <Input value={probeStepsText} onChange={(e) => setProbeStepsText(e.target.value)} placeholder="逗号分隔，例如 50,100,150" />
+              </div>
+              <div className="train-field">
+                <span className="setting-label">测试 Seed</span>
+                <InputNumber min={0} value={probeSeed} onChange={(value) => setProbeSeed(value ?? 42)} style={{ width: '100%' }} />
+              </div>
+              <div className="train-field" style={{ gridColumn: '1 / -1' }}>
+                <span className="setting-label">测试提示词</span>
+                <Input value={probePrompt} onChange={(e) => setProbePrompt(e.target.value)} placeholder="每次测试用同一个 prompt 和 seed 出图，便于前后对比" />
+              </div>
+            </>
+          ) : null}
             </div>
           </Collapse.Panel>
         </Collapse>
@@ -2071,6 +2281,24 @@ export default function TrainPanel() {
               ) : null}
             </div>
             <Line data={trainJob.loss_history} xField="step" yField="loss" height={220} point={{ size: 2 }} />
+          </div>
+        ) : null}
+        {probeItems.length ? (
+          <div className="train-loss">
+            <div className="train-stats">
+              <Tag color="blue">训练中测试</Tag>
+              {trainJob?.probing_step ? (
+                <Tag color="processing">出图中：第 {trainJob.probing_step} 步</Tag>
+              ) : null}
+            </div>
+            <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
+              {probeItems.map((item) => (
+                <div key={item.step} style={{ textAlign: 'center' }}>
+                  <Image src={item.image_url} width={160} height={160} style={{ objectFit: 'cover', borderRadius: 8 }} />
+                  <div style={{ fontSize: 12, color: '#6b7280' }}>第 {item.step} 步</div>
+                </div>
+              ))}
+            </div>
           </div>
         ) : null}
         {trainJob?.error ? <div className="train-status-text">失败：{trainJob.error}</div> : null}
@@ -2627,6 +2855,26 @@ export default function TrainPanel() {
       </Modal>
 
       <Modal
+        title="模型架构无法识别"
+        open={unknownArchOpen}
+        onCancel={() => setUnknownArchOpen(false)}
+        onOk={() => {
+          setUnknownArchOpen(false);
+          unknownArchConfirmRef.current = true;
+          void runStartTraining(false, overwriteOutputRef.current).finally(() => {
+            unknownArchConfirmRef.current = false;
+          });
+        }}
+        okText="仍然开始训练"
+        okButtonProps={{ danger: true }}
+      >
+        <div className="prompt-set-detail">
+          {unknownArchDetail}
+          <div>继续训练可能因为架构不匹配直接失败。确认所选文件确实是 Anima 架构后再继续。</div>
+        </div>
+      </Modal>
+
+      <Modal
         title="LoRA 名称与已有产物重复"
         open={nameConflictOpen}
         onCancel={() => setNameConflictOpen(false)}
@@ -2657,7 +2905,7 @@ export default function TrainPanel() {
         open={checkOpen}
         onCancel={() => setCheckOpen(false)}
         footer={<Button onClick={() => setCheckOpen(false)}>关闭</Button>}
-        width={720}
+        width={880}
       >
         {checkData ? (
           <div className="prompt-set-detail">
@@ -2684,6 +2932,116 @@ export default function TrainPanel() {
               <div>
                 <b>重复组：</b>
                 {checkData.duplicates.map((group) => group.join(' / ')).join('；')}
+              </div>
+            ) : null}
+            <div>
+              <b>标签问题：</b>
+              <Tag color={checkData.tag_issues.length > 0 ? 'orange' : 'green'}>
+                共 {checkData.tag_issues.length} 条
+              </Tag>
+              {checkData.tag_auto_fixable_total > 0 ? (
+                <span>其中 {checkData.tag_auto_fixable_total} 条可一键修复</span>
+              ) : null}
+              {checkData.tag_auto_fixable_total > 0 ? (
+                <Button
+                  size="small"
+                  type="primary"
+                  ghost
+                  loading={checkFixingKey === '__all__'}
+                  onClick={handleFixAll}
+                  style={{ marginLeft: 8 }}
+                >
+                  全部修复
+                </Button>
+              ) : null}
+            </div>
+            {checkData.tag_issues.length > 0 ? (
+              <Table
+                rowKey={(issue) => `${issue.file}|${issue.tag}|${issue.kind}`}
+                size="small"
+                dataSource={checkData.tag_issues}
+                columns={tagIssueColumns}
+                pagination={{ pageSize: 10, showSizeChanger: false }}
+              />
+            ) : null}
+          </div>
+        ) : null}
+      </Modal>
+
+      <Modal
+        title="从 Danbooru 抓取训练图"
+        open={crawlOpen}
+        footer={null}
+        width={920}
+        destroyOnClose
+        onCancel={() => setCrawlOpen(false)}
+      >
+        <Space wrap style={{ marginBottom: 12 }}>
+          <Input
+            placeholder="标签，例如 luna_(honkai_impact) solo"
+            value={crawlTags}
+            onChange={(event) => setCrawlTags(event.target.value)}
+            style={{ width: 340 }}
+          />
+          <InputNumber min={1} max={50} value={crawlLimit} onChange={(value) => setCrawlLimit(value ?? 20)} addonBefore="数量" />
+          <InputNumber min={0} max={10000} value={crawlScore} onChange={(value) => setCrawlScore(value)} addonBefore="分数≥" style={{ width: 150 }} />
+          <Select
+            value={crawlRating}
+            onChange={setCrawlRating}
+            options={[
+              { label: '不限分级', value: '' },
+              { label: 'general', value: 'g' },
+              { label: 'sensitive', value: 's' },
+              { label: 'explicit', value: 'e' },
+            ]}
+            style={{ width: 130 }}
+          />
+          <Button type="primary" loading={crawlLoading} onClick={() => void handleCrawlPreview()}>
+            预览
+          </Button>
+        </Space>
+        {crawlPosts.length ? (
+          <>
+            <div style={{ marginBottom: 8 }}>
+              共 {crawlPosts.length} 张，已选 {crawlSelected.length} 张
+              <Button size="small" type="link" onClick={() => setCrawlSelected(crawlPosts.map((post) => post.id))}>
+                全选
+              </Button>
+              <Button size="small" type="link" onClick={() => setCrawlSelected([])}>
+                清空
+              </Button>
+            </div>
+            <Checkbox.Group
+              value={crawlSelected}
+              onChange={(values) => setCrawlSelected(values as number[])}
+              style={{ width: '100%' }}
+            >
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(150px, 1fr))', gap: 12, maxHeight: 420, overflowY: 'auto' }}>
+                {crawlPosts.map((post) => (
+                  <div key={post.id} style={{ border: '1px solid #e5e7eb', borderRadius: 8, padding: 6 }}>
+                    <Checkbox value={post.id}>
+                      <Image src={post.preview_url} alt={`post ${post.id}`} style={{ width: '100%', height: 150, objectFit: 'cover' }} />
+                    </Checkbox>
+                    <div style={{ fontSize: 12, color: '#6b7280', marginTop: 4 }}>
+                      #{post.id} · 分数 {post.score ?? 0}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </Checkbox.Group>
+            <Button type="primary" style={{ marginTop: 12 }} loading={crawlImporting} onClick={() => void handleCrawlImport()}>
+              导入选中（{crawlSelected.length} 张）
+            </Button>
+          </>
+        ) : null}
+        {crawlResult ? (
+          <div style={{ marginTop: 12, fontSize: 13 }}>
+            <Tag color="green">导入 {crawlResult.imported.length}</Tag>
+            <Tag>跳过 {crawlResult.skipped.length}</Tag>
+            <Tag color={crawlResult.failed.length ? 'red' : 'default'}>失败 {crawlResult.failed.length}</Tag>
+            {crawlResult.failed.length ? (
+              <div style={{ marginTop: 6, color: '#b91c1c' }}>
+                {crawlResult.failed.slice(0, 5).map((item) => `#${item.id} ${item.reason}`).join('；')}
               </div>
             ) : null}
           </div>
