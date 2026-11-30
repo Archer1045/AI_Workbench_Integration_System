@@ -23,7 +23,7 @@ import preset_asset_service  # noqa: E402
 import services  # noqa: E402
 import task_registry  # noqa: E402
 import task_resources  # noqa: E402
-from routers import chat, companion, draw, external_galleries as external_galleries_router, image_tools, preset_assets, prompt, prompt_sets, records, resources, services_router, settings_router, storyboard, train, video  # noqa: E402
+from routers import blender, chat, companion, crawl, draw, external_galleries as external_galleries_router, image_tools, preset_assets, prompt, prompt_sets, records, resources, services_router, settings_router, storyboard, train, video  # noqa: E402
 import ak_assistant  # noqa: E402
 import fgo_assistant  # noqa: E402
 import hsr_assistant  # noqa: E402
@@ -103,6 +103,8 @@ app.include_router(records.router)
 app.include_router(services_router.router)
 app.include_router(settings_router.router)
 app.include_router(train.router)
+app.include_router(crawl.router)
+app.include_router(blender.router)
 app.include_router(prompt_sets.router)
 app.include_router(companion.router)
 app.include_router(resources.router)

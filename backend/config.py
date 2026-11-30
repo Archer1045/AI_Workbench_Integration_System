@@ -156,6 +156,26 @@ COMFY_HOST, COMFY_PORT = _endpoint_parts(COMFY_URL, COMFY_HOST, COMFY_PORT)
 COMFY_GENERATE_TIMEOUT = int(_env("COMFY_GENERATE_TIMEOUT", "600"))
 LORAS_DIR = Path(_env("COMFY_LORAS_DIR", r"D:\AI\ComfyUI\models\loras"))
 MODELS_DIR = Path(_env("COMFY_DIFFUSION_MODELS_DIR", r"D:\AI\ComfyUI\models\diffusion_models"))
+MODELS_ROOT = Path(_env("COMFY_MODELS_ROOT", str(MODELS_DIR.parent)))
+TEXT_ENCODERS_DIR = Path(_env("COMFY_TEXT_ENCODERS_DIR", str(MODELS_ROOT / "text_encoders")))
+VAE_DIR = Path(_env("COMFY_VAE_DIR", str(MODELS_ROOT / "vae")))
+MODEL_SCAN_CACHE = Path(
+    _env("MODEL_SCAN_CACHE", str(PROJECT_ROOT / "studio" / "backend" / "data" / "model_scan_cache.json"))
+)
+TAG_DB_PATH = Path(_env("DANBOORU_TAG_DB", r"D:\AI\danbooru-tags\danbooru_tags.db"))
+CRAWL_STATE_PATH = Path(
+    _env("DANBOORU_CRAWL_STATE", str(PROJECT_ROOT / "studio" / "backend" / "data" / "crawl_tasks.json"))
+)
+EDGE_CDP_ENDPOINT = _env("EDGE_CDP_ENDPOINT", "http://127.0.0.1:9222").rstrip("/")
+DANBOORU_ORIGIN = _env("DANBOORU_ORIGIN", "https://danbooru.donmai.us").rstrip("/")
+BLENDER_ROOT = Path(_env("BLENDER_ROOT", r"D:\AI\Blender"))
+BLENDER_EXE = Path(_env("BLENDER_EXE", str(BLENDER_ROOT / "blender-5.2.3-windows-x64" / "blender.exe")))
+BLENDER_JOBS_DIR = Path(
+    _env("BLENDER_JOBS_DIR", str(PROJECT_ROOT / "studio" / "backend" / "data" / "blender_jobs"))
+)
+CHARACTERS_PATH = Path(
+    _env("CHARACTERS_PATH", str(PROJECT_ROOT / "studio" / "backend" / "data" / "characters.json"))
+)
 CLIP_NAME = _env("ANIMA_CLIP_NAME", "qwen_3_06b_base.safetensors")
 VAE_NAME = _env("ANIMA_VAE_NAME", "qwen_image_vae.safetensors")
 QWEN3_PATH = Path(_env("ANIMA_QWEN3_PATH", r"D:\AI\ComfyUI\models\text_encoders\qwen_3_06b_base.safetensors"))
@@ -240,7 +260,7 @@ DRAW_DEFAULT_LORA_STRENGTH_MODEL = _env_float("DRAW_DEFAULT_LORA_STRENGTH_MODEL"
 DRAW_DEFAULT_LORA_STRENGTH_CLIP = _env_float("DRAW_DEFAULT_LORA_STRENGTH_CLIP", 0.8)
 DRAW_GROUP_COUNT_MIN = _env_int("DRAW_GROUP_COUNT_MIN", 1)
 DRAW_MAX_GROUP_COUNT = _env_int("DRAW_MAX_GROUP_COUNT", 20)
-DRAW_MAX_TOTAL_COUNT = _env_int("DRAW_MAX_TOTAL_COUNT", 100)
+DRAW_MAX_TOTAL_COUNT = _env_int("DRAW_MAX_TOTAL_COUNT", 300)
 DRAW_WIDTH_MIN = _env_int("DRAW_WIDTH_MIN", 256)
 DRAW_WIDTH_MAX = _env_int("DRAW_WIDTH_MAX", 4096)
 DRAW_HEIGHT_MIN = _env_int("DRAW_HEIGHT_MIN", 256)
@@ -386,7 +406,7 @@ PRESET_ASSET_TARGETS = {
         "quality": 95,
     },
     "clothing": {
-        "generation_size": (540, 960),
+        "generation_size": (832, 1216),
         "output_size": (270, 480),
         "format": "WEBP",
         "quality": 90,
@@ -398,7 +418,7 @@ PRESET_ASSET_TARGETS = {
         "quality": 90,
     },
     "body": {
-        "generation_size": (540, 960),
+        "generation_size": (832, 1216),
         "output_size": (270, 480),
         "format": "WEBP",
         "quality": 90,
@@ -416,7 +436,7 @@ PRESET_ASSET_TARGETS = {
         "quality": 90,
     },
     "character": {
-        "generation_size": (540, 960),
+        "generation_size": (832, 1216),
         "output_size": (270, 480),
         "format": "WEBP",
         "quality": 90,

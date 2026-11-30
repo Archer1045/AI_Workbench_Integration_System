@@ -63,7 +63,8 @@ CREATE TABLE IF NOT EXISTS draw_records (
     mask_image_path TEXT,
     masked_prompt TEXT,
     inpaint_denoise REAL,
-    edit_params_json TEXT DEFAULT '{}'
+    edit_params_json TEXT DEFAULT '{}',
+    review_json TEXT NOT NULL DEFAULT '{}'
 );
 CREATE TABLE IF NOT EXISTS prompt_agent_records (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -307,7 +308,7 @@ _TABLES = {
 }
 
 # SQLite 版本化迁移：新库与旧库都从 user_version=0 开始依次执行。
-SCHEMA_VERSION = 36
+SCHEMA_VERSION = 38
 
 
 def get_connection() -> sqlite3.Connection:
@@ -1322,6 +1323,54 @@ def _migration_036_character_identity_tags(conn: sqlite3.Connection) -> None:
         )
 
 
+def _migration_037_draw_review(conn: sqlite3.Connection) -> None:
+    """Record post-generation visual review results on the draw record."""
+    if "review_json" not in _table_columns(conn, "draw_records"):
+        conn.execute(
+            "ALTER TABLE draw_records "
+            "ADD COLUMN review_json TEXT NOT NULL DEFAULT '{}'"
+        )
+
+
+def _migration_038_blender_character_assets(conn: sqlite3.Connection) -> None:
+    """3D 角色与资产库：角色注册与可追溯的 VRM/PMX 资产版本。"""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS characters (
+            character_id TEXT PRIMARY KEY,
+            name TEXT NOT NULL DEFAULT '',
+            work TEXT NOT NULL DEFAULT '',
+            vrm_path TEXT NOT NULL DEFAULT '',
+            vrm_sha256 TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'active',
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS character_assets (
+            asset_id TEXT PRIMARY KEY,
+            character_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            version TEXT NOT NULL DEFAULT '1',
+            path TEXT NOT NULL,
+            sha256 TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'active',
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL,
+            UNIQUE (character_id, kind, sha256)
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_character_assets_character "
+        "ON character_assets(character_id, kind)"
+    )
+
+
 _MIGRATIONS = (
     _migration_001_compat,
     _migration_002_background_jobs,
@@ -1359,6 +1408,8 @@ _MIGRATIONS = (
     _migration_034_managed_reference_galleries,
     _migration_035_gallery_pose_links,
     _migration_036_character_identity_tags,
+    _migration_037_draw_review,
+    _migration_038_blender_character_assets,
 )
 
 
@@ -1521,15 +1572,26 @@ def finish_draw(
     seed: int | None,
     status: str,
     error: str | None = None,
+    review_json: str | None = None,
 ) -> None:
     with get_connection() as conn:
         conn.execute(
             """
             UPDATE draw_records
-            SET finished_at = ?, duration_seconds = ?, image_path = ?, image_url = ?, seed = ?, status = ?, error = ?
+            SET finished_at = ?, duration_seconds = ?, image_path = ?, image_url = ?, seed = ?, status = ?, error = ?, review_json = ?
             WHERE id = ?
             """,
-            (now_iso(), duration_seconds, image_path, image_url, seed, status, error, record_id),
+            (
+                now_iso(),
+                duration_seconds,
+                image_path,
+                image_url,
+                seed,
+                status,
+                error,
+                review_json if review_json is not None else "{}",
+                record_id,
+            ),
         )
 
 
@@ -5400,3 +5462,106 @@ def backup_database(dest_dir) -> dict:
         "size_mb": round(backup_path.stat().st_size / (1024 * 1024), 2),
         "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
     }
+
+def upsert_character(
+    character_id: str,
+    name: str,
+    work: str,
+    vrm_path: str,
+    vrm_sha256: str,
+    metadata: dict | None = None,
+) -> None:
+    """写入或更新 3D 角色注册记录。"""
+    timestamp = now_iso()
+    with get_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO characters (
+                character_id, name, work, vrm_path, vrm_sha256,
+                status, metadata_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?)
+            ON CONFLICT(character_id) DO UPDATE SET
+                name = excluded.name,
+                work = excluded.work,
+                vrm_path = excluded.vrm_path,
+                vrm_sha256 = excluded.vrm_sha256,
+                metadata_json = excluded.metadata_json,
+                updated_at = excluded.updated_at
+            """,
+            (
+                character_id,
+                name,
+                work,
+                vrm_path,
+                vrm_sha256,
+                json.dumps(metadata or {}, ensure_ascii=False),
+                timestamp,
+                timestamp,
+            ),
+        )
+
+
+def register_character_asset(
+    character_id: str,
+    kind: str,
+    path: str,
+    sha256: str,
+    version: str = "1",
+    metadata: dict | None = None,
+) -> dict:
+    """登记一条角色资产（同角色同类型同哈希幂等）。"""
+    timestamp = now_iso()
+    asset_id = uuid.uuid4().hex
+    with get_connection() as conn:
+        existing = conn.execute(
+            "SELECT asset_id FROM character_assets "
+            "WHERE character_id = ? AND kind = ? AND sha256 = ?",
+            (character_id, kind, sha256),
+        ).fetchone()
+        if existing:
+            asset_id = str(existing["asset_id"])
+        else:
+            conn.execute(
+                """
+                INSERT INTO character_assets (
+                    asset_id, character_id, kind, version, path, sha256,
+                    status, metadata_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)
+                """,
+                (
+                    asset_id,
+                    character_id,
+                    kind,
+                    version,
+                    path,
+                    sha256,
+                    json.dumps(metadata or {}, ensure_ascii=False),
+                    timestamp,
+                ),
+            )
+    return {"asset_id": asset_id, "character_id": character_id, "kind": kind, "sha256": sha256}
+
+
+def list_character_assets(character_id: str) -> list[dict]:
+    """按角色查询资产列表（新的在前）。"""
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT asset_id, character_id, kind, version, path, sha256, "
+            "status, metadata_json, created_at FROM character_assets "
+            "WHERE character_id = ? ORDER BY created_at DESC",
+            (character_id,),
+        ).fetchall()
+    return [
+        {
+            "asset_id": row["asset_id"],
+            "character_id": row["character_id"],
+            "kind": row["kind"],
+            "version": row["version"],
+            "path": row["path"],
+            "sha256": row["sha256"],
+            "status": row["status"],
+            "metadata": json.loads(row["metadata_json"] or "{}"),
+            "created_at": row["created_at"],
+        }
+        for row in rows
+    ]
