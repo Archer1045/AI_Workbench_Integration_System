@@ -12,6 +12,7 @@ router = APIRouter()
 
 CONTENT_RESTRICTION_KEY = "content_restriction"
 VISUAL_REVIEW_KEY = "visual_review_enabled"
+PEOPLE_GUARD_KEY = "people_guard_enabled"
 VLM_MODEL_KEY = "vlm_model"
 DATA_RETENTION_KEY = "data_retention_days"
 PROMPT_SEMANTIC_CHECK_KEY = "prompt_semantic_check"
@@ -84,6 +85,25 @@ def set_visual_review(payload: dict = Body(...)) -> dict:
     """开启或关闭生成后视觉复核。"""
     enabled = bool(payload.get("enabled", True))
     database.set_setting(VISUAL_REVIEW_KEY, "true" if enabled else "false")
+    return {"enabled": enabled}
+
+
+def people_guard_enabled() -> bool:
+    """人数守门开关，默认关闭；与内容复核解耦，可单独开启。"""
+    return database.get_setting(PEOPLE_GUARD_KEY, "false") == "true"
+
+
+@router.get("/api/settings/people-guard")
+def get_people_guard() -> dict:
+    """返回人数守门状态。"""
+    return {"enabled": people_guard_enabled()}
+
+
+@router.post("/api/settings/people-guard")
+def set_people_guard(payload: dict = Body(...)) -> dict:
+    """开启或关闭人数守门。"""
+    enabled = bool(payload.get("enabled", True))
+    database.set_setting(PEOPLE_GUARD_KEY, "true" if enabled else "false")
     return {"enabled": enabled}
 
 

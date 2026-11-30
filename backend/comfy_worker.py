@@ -26,6 +26,9 @@ VAE_NAME = config.VAE_NAME
 
 WLR_RE = re.compile(r"<wlr:([^:>]+)(?::([0-9.]+))?(?::([0-9.]+))?(?::([0-9.]+))?>")
 
+# 角色分区模式下，全图条件的权重：只用来稳住整体构图、场景与画风。
+REGION_BASE_STRENGTH = 0.3
+
 
 class GenerationCancelled(RuntimeError):
     """Raised when an inpaint job is cancelled while ComfyUI is running."""
@@ -128,6 +131,7 @@ def build_workflow(
     masked_prompt: str | None = None,
     mask_image: str | None = None,
     inpaint_denoise: float = 0.72,
+    character_regions: list[dict] | None = None,
 ) -> tuple[dict, int]:
     generation_specs.require_workflow_supported(model_name)
     graph: dict = {}
@@ -209,13 +213,69 @@ def build_workflow(
         "class_type": "EmptyLatentImage",
         "inputs": {"width": int(width), "height": int(height), "batch_size": 1},
     }
+    # 角色分区：每个角色吃自己的文本条件，全图条件只保留低权重的构图与场景。
+    # Anima 的 latent 是三维空间（T, H, W），必须用 Video 版节点，二维版会在
+    # resolve_areas_and_cond_masks_multidim 里因 area 元素不足抛 IndexError。
+    positive_ref: list = [pos_id, 0]
+    if character_regions:
+        base_area_id = str(node_id)
+        node_id += 1
+        graph[base_area_id] = {
+            "class_type": "ConditioningSetAreaPercentageVideo",
+            "inputs": {
+                "conditioning": [pos_id, 0],
+                "width": 1.0,
+                "height": 1.0,
+                "temporal": 1.0,
+                "x": 0.0,
+                "y": 0.0,
+                "z": 0.0,
+                "strength": REGION_BASE_STRENGTH,
+            },
+        }
+        positive_ref = [base_area_id, 0]
+        for region in character_regions:
+            text = str(region.get("prompt") or "").strip()
+            if not text:
+                continue
+            enc_id = str(node_id)
+            node_id += 1
+            area_id = str(node_id)
+            node_id += 1
+            graph[enc_id] = {
+                "class_type": "CLIPTextEncode",
+                "inputs": {"clip": ["2", 0], "text": text},
+            }
+            graph[area_id] = {
+                "class_type": "ConditioningSetAreaPercentageVideo",
+                "inputs": {
+                    "conditioning": [enc_id, 0],
+                    "width": float(region.get("w", 0.5)),
+                    "height": float(region.get("h", 1.0)),
+                    "temporal": 1.0,
+                    "x": float(region.get("x", 0.0)),
+                    "y": float(region.get("y", 0.0)),
+                    "z": 0.0,
+                    "strength": float(region.get("strength", 1.0)),
+                },
+            }
+            comb_id = str(node_id)
+            node_id += 1
+            graph[comb_id] = {
+                "class_type": "ConditioningCombine",
+                "inputs": {
+                    "conditioning_1": positive_ref,
+                    "conditioning_2": [area_id, 0],
+                },
+            }
+            positive_ref = [comb_id, 0]
     if seed is None:
         seed = random.randint(0, 2**63 - 1)
     graph[sample_id] = {
         "class_type": "KSampler",
         "inputs": {
             "model": [model_src, 0],
-            "positive": [pos_id, 0],
+            "positive": positive_ref,
             "negative": [neg_id, 0],
             "latent_image": [lat_id, 0],
             "seed": seed,
@@ -761,6 +821,7 @@ def generate(
     masked_prompt: str | None = None,
     mask_image: str | None = None,
     inpaint_denoise: float = 0.72,
+    character_regions: list[dict] | None = None,
 ) -> dict:
     if timeout is None:
         timeout = config.COMFY_GENERATE_TIMEOUT
@@ -780,6 +841,7 @@ def generate(
         masked_prompt=masked_prompt,
         mask_image=mask_image,
         inpaint_denoise=inpaint_denoise,
+        character_regions=character_regions,
     )
     client_id = uuid.uuid4().hex
     start = time.time()

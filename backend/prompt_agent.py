@@ -1023,6 +1023,25 @@ def _wd14_rating(wd14_result: dict) -> str:
     return "unknown"
 
 
+def _content_restriction_enabled() -> bool:
+    """读取内容限制开关，key 与默认值跟 settings_router 保持一致。"""
+    return database.get_setting("content_restriction", "false") == "true"
+
+
+def _filter_raw_tags(tags: list[str]) -> list[str]:
+    """WD14 / VLM 原始标签也要过同一套内容策略，避免绕过槽位过滤混进最终提示词。"""
+    restricted = _content_restriction_enabled()
+    kept: list[str] = []
+    for tag in tags or []:
+        text = str(tag).strip()
+        if not text or content_filter.is_hard_blocked(text):
+            continue
+        if restricted and content_filter.is_nsfw(text):
+            continue
+        kept.append(text)
+    return kept
+
+
 def _merge_wd14_tags(result: dict, wd14_result: dict) -> str:
     """把结构化 details 转成分槽标签，再与 WD14、VLM 标签合并；slot_tags 回填到结果里。"""
     vlm_tags = [tag.strip() for tag in str(result.get("prompt") or "").split(",") if tag.strip()]
@@ -1030,9 +1049,17 @@ def _merge_wd14_tags(result: dict, wd14_result: dict) -> str:
     rating = str((result.get("analysis") or {}).get("rating") or "sfw")
     slot_tags = _describe_to_tags(details, wd14_result["tags"], rating)
     details, slot_tags = _apply_content_policy(details, slot_tags)
+    merged_wd14 = _filter_raw_tags(list(wd14_result.get("tags") or []))
+    merged_vlm = _filter_raw_tags(vlm_tags)
+    analysis = result.get("analysis")
+    if isinstance(analysis, dict):
+        wd14_meta = analysis.get("wd14")
+        if isinstance(wd14_meta, dict) and "tags" in wd14_meta:
+            # 分析详情也会回给前端，原始 WD14 标签同样按内容策略收一遍。
+            wd14_meta["tags"] = merged_wd14
     result["details"] = details
     result["slot_tags"] = slot_tags
-    return _merge_all_tags(slot_tags, wd14_result["tags"], vlm_tags, details)
+    return _merge_all_tags(slot_tags, merged_wd14, merged_vlm, details)
 
 
 _SLOT_TAG_KEYS = (
@@ -1340,16 +1367,22 @@ def _describe_to_tags(
 
 def _apply_content_policy(details: dict, slot_tags: dict) -> tuple[dict, dict]:
     """内容过滤：details 各槽位与分槽标签逐项过硬拦截，negative 额外剔除 R18。"""
+    restricted = _content_restriction_enabled()
     filtered_details: dict[str, object] = {}
     garment_type = str(details.get("garment_type") or "")
     filtered_details["garment_type"] = (
-        garment_type if garment_type and not content_filter.is_hard_blocked(garment_type) else ""
+        garment_type
+        if garment_type
+        and not content_filter.is_hard_blocked(garment_type)
+        and not (restricted and content_filter.is_nsfw(garment_type))
+        else ""
     )
     for slot in (*_VLM_DETAIL_SLOTS, "palette"):
         filtered_details[slot] = [
             item
             for item in (details.get(slot) or [])
             if not content_filter.is_hard_blocked(str(item))
+            and not (restricted and content_filter.is_nsfw(str(item)))
         ]
     filtered_slots: dict[str, list[dict]] = {}
     for slot in _SLOT_TAG_KEYS:
@@ -1357,6 +1390,8 @@ def _apply_content_policy(details: dict, slot_tags: dict) -> tuple[dict, dict]:
         for item in slot_tags.get(slot) or []:
             tag = str(item.get("tag") or "")
             if not tag or content_filter.is_hard_blocked(tag):
+                continue
+            if restricted and content_filter.is_nsfw(tag):
                 continue
             if slot == "negative" and _is_r18_tag(tag):
                 continue
@@ -2726,15 +2761,15 @@ POSE_PRESETS = [
 
     # SM/束缚（10）
     _pose_preset("sm_wrist_raise_restraint", "SM/束缚", "举腕约束姿态", "角色B双手腕由软质腕带固定在头顶横杆，角色A站在侧后方调整装饰扣件，两人轮廓清楚", ["2 people", "raised wrists", "soft wrist restraint pose", "decorative frame", "symbolic restraint", "clear body separation"], people="双人", orientation="中性", role_slots=["引导角色", "约束角色"], body_separation=True, contact_points=["手腕与软带", "横杆", "肩部"], camera="全身", sequence="约束", rating="R18", intensity="强化", draw_prompt="two separate anime characters in one wide shot: character B stands upright with both wrists raised inside soft decorative cuffs attached to an overhead padded frame, character A stands beside the frame adjusting a shoulder strap; both full bodies and faces visible, natural skin, clear gaps between bodies, static fashion pose", compatibility=["scene_wall_brace", "scene_rope_workshop"]),
-    _pose_preset("sm_kneeling_collar_display", "SM/束缚", "跪姿项圈展示", "角色B端坐跪姿展示装饰性项圈，角色A在其侧方观察，项圈与软带保持静态可分离", ["2 people", "kneeling collar display", "decorative collar", "soft display strap", "static fashion pose", "separated silhouettes"], people="双人", orientation="中性", role_slots=["展示角色", "观察角色"], body_separation=True, contact_points=["项圈装饰", "手部"], camera="中景", sequence="约束", rating="R18", intensity="强化", draw_prompt="two separate anime characters in one medium shot: character B kneels upright in a calm display pose wearing a decorative collar and a short soft display strap, character A stands beside them observing; both faces and upper bodies visible, static fashion accessories, clear silhouettes", compatibility=["scene_collar_display", "scene_gothic_leather_lounge"]),
+    _pose_preset("sm_kneeling_collar_display", "SM/束缚", "跪姿项圈展示", "角色B端坐跪姿展示装饰性项圈，角色A在其侧方观察，项圈与软带保持静态可分离", ["2 people", "kneeling collar display", "decorative collar", "soft display strap", "static fashion pose", "clearly separated figures"], people="双人", orientation="中性", role_slots=["展示角色", "观察角色"], body_separation=True, contact_points=["项圈装饰", "手部"], camera="中景", sequence="约束", rating="R18", intensity="强化", draw_prompt="two separate anime characters in one medium shot: character B kneels upright in a calm display pose wearing a decorative collar and a short soft display strap, character A stands beside them observing; both faces and upper bodies visible, static fashion accessories, clearly drawn figures", compatibility=["scene_collar_display", "scene_gothic_leather_lounge"]),
     _pose_preset("sm_wrist_cuffs_back", "SM/束缚", "背腕扣具站姿", "角色B站立并将双手置于背后，佩戴装饰性腕扣，角色A从侧面检查肩背线条", ["2 people", "wrist cuffs behind back", "standing display", "decorative cuffs", "symbolic restraint", "clear posture"], people="双人", orientation="中性", role_slots=["检查角色", "展示角色"], body_separation=True, contact_points=["手腕扣具", "肩部"], camera="全身", sequence="约束", rating="R18", intensity="强化", draw_prompt="two separate anime characters in one full-body anime shot: character B stands with both hands behind their back wearing decorative wrist cuffs, character A stands to the side examining the posture; full bodies visible, arms and hands remain anatomically distinct, static fashion pose", compatibility=["scene_leather_harness_room", "scene_open_restraint_gallery"]),
     _pose_preset("sm_side_restraint_recline", "SM/束缚", "侧卧约束依靠", "角色B侧卧在软垫上，装饰性软带沿腰部与大腿固定，角色A坐在近旁保持接触清楚", ["2 people", "side recline", "soft decorative straps", "restraint pose", "padded support", "separated bodies"], people="双人", orientation="中性", role_slots=["陪伴角色", "倚卧角色"], body_separation=True, contact_points=["腰部软带", "大腿软带", "软垫"], camera="中景", sequence="约束", rating="R18", intensity="强化", draw_prompt="two separate anime characters in one medium side-view shot: character B reclines comfortably on a padded surface with soft decorative straps around the waist and thighs, character A sits nearby with one hand resting on the cushion; clear contact points and separate body silhouettes, static fashion pose", compatibility=["scene_rope_bed", "scene_gothic_leather_lounge"]),
     _pose_preset("sm_wall_strap_pose", "SM/束缚", "墙面软带姿态", "角色B面对软垫墙站立，手腕放入装饰性软带，角色A从侧方调整肩部束带", ["2 people", "padded wall", "soft wrist straps", "wall restraint pose", "decorative harness", "clear spacing"], people="双人", orientation="中性", role_slots=["调整角色", "墙面角色"], body_separation=True, contact_points=["手腕软带", "肩部束带", "软垫墙"], camera="全身", sequence="约束", rating="R18", intensity="强化", draw_prompt="two separate anime characters in one full-body side-view shot: character B stands facing a padded wall with soft decorative wrist straps, character A stands beside them adjusting a shoulder harness; both bodies and limbs separately visible, static display pose", compatibility=["scene_wall_brace", "scene_latex_showroom"]),
     _pose_preset("sm_floor_chain_kneel", "SM/束缚", "地面链饰跪姿", "角色B跪坐在软垫上，佩戴宽松装饰链与腕扣，角色A站在侧方保持示意性主导姿态", ["2 people", "floor kneeling", "decorative chain accessory", "loose wrist cuffs", "symbolic power exchange", "separated bodies"], people="双人", orientation="中性", role_slots=["主导角色", "跪姿角色"], body_separation=True, contact_points=["腕扣", "软垫", "肩部"], camera="全身", sequence="约束", rating="R18", intensity="强化", draw_prompt="two separate anime characters in one full-body anime shot: character B kneels upright on a padded floor with a loose decorative chain accessory and wrist cuffs, character A stands beside them in a calm dominant pose; loose accessories remain static and non-tensioned, both bodies clearly separated", compatibility=["scene_dungeon_showcase", "scene_rope_workshop"]),
-    _pose_preset("sm_suspension_harness_pose", "SM/束缚", "软吊带悬浮姿态", "角色B由宽软质吊带稳定支撑，角色A在侧方确认重心，支架与身体轮廓清楚", ["2 people", "soft suspension harness pose", "padded support straps", "floating support", "stable center of gravity", "separated silhouettes"], people="双人", orientation="中性", role_slots=["辅助角色", "悬浮角色"], body_separation=True, contact_points=["腰部软带", "腿部支撑", "支架"], camera="全身", sequence="约束", rating="R18", intensity="极限", draw_prompt="two separate anime characters in one full-body wide shot: character B is supported by broad padded harness straps from a stable support rig with a clear center of gravity, character A stands to the side guiding the pose; both complete bodies and faces visible, soft straps remain decorative", compatibility=["scene_suspension_rig", "scene_device_display_stage"]),
-    _pose_preset("sm_dominant_respondent_standoff", "SM/束缚", "主从对峙站姿", "两名角色面对面站立形成主从构图，服装与姿态对比明确但不发生身体融合", ["2 people", "dominant and respondent standoff", "face to face", "power exchange pose", "clear posture contrast", "separated silhouettes"], people="双人", orientation="中性", role_slots=["主导角色", "回应角色"], body_separation=True, contact_points=["视线", "衣领装饰", "手部"], camera="全身", sequence="前戏", rating="R18", intensity="强化", draw_prompt="two separate anime characters standing face to face in one full-body anime shot: fashion outfit with decorative collar and harness details creates a clear dominant-and-respondent composition; both silhouettes fully separated, expressions and posture contrast visible", compatibility=["scene_throne_command", "scene_neon_underground_hall"]),
+    _pose_preset("sm_suspension_harness_pose", "SM/束缚", "软吊带悬浮姿态", "角色B由宽软质吊带稳定支撑，角色A在侧方确认重心，支架与身体轮廓清楚", ["2 people", "soft suspension harness pose", "padded support straps", "floating support", "stable center of gravity", "clearly separated figures"], people="双人", orientation="中性", role_slots=["辅助角色", "悬浮角色"], body_separation=True, contact_points=["腰部软带", "腿部支撑", "支架"], camera="全身", sequence="约束", rating="R18", intensity="极限", draw_prompt="two separate anime characters in one full-body wide shot: character B is supported by broad padded harness straps from a stable support rig with a clear center of gravity, character A stands to the side guiding the pose; both complete bodies and faces visible, soft straps remain decorative", compatibility=["scene_suspension_rig", "scene_device_display_stage"]),
+    _pose_preset("sm_dominant_respondent_standoff", "SM/束缚", "主从对峙站姿", "两名角色面对面站立形成主从构图，服装与姿态对比明确但不发生身体融合", ["2 people", "dominant and respondent standoff", "face to face", "power exchange pose", "clear posture contrast", "clearly separated figures"], people="双人", orientation="中性", role_slots=["主导角色", "回应角色"], body_separation=True, contact_points=["视线", "衣领装饰", "手部"], camera="全身", sequence="前戏", rating="R18", intensity="强化", draw_prompt="two separate anime characters standing face to face in one full-body anime shot: fashion outfit with decorative collar and harness details creates a clear dominant-and-respondent composition; both silhouettes fully separated, expressions and posture contrast visible", compatibility=["scene_throne_command", "scene_neon_underground_hall"]),
     _pose_preset("sm_sensory_blindfold_kneel", "SM/束缚", "眼罩跪姿引导", "角色B佩戴静态眼罩跪坐，角色A将单手轻放在其肩部进行示意性引导", ["2 people", "blindfold pose", "kneeling", "symbolic guidance", "static sensory accessory", "separated bodies"], people="双人", orientation="中性", role_slots=["引导角色", "感官角色"], body_separation=True, contact_points=["眼罩", "肩部", "手部"], camera="中景", sequence="约束", rating="R18", intensity="强化", draw_prompt="two separate anime characters in one medium shot: character B kneels upright wearing a static decorative blindfold, character A stands beside them with one hand resting lightly on the shoulder in a calm guiding gesture; both faces and upper bodies visible", compatibility=["scene_blindfold_chamber", "scene_sensory_pod"]),
-    _pose_preset("sm_rope_frame_standing", "SM/束缚", "绳架站姿", "两名角色站在开放式绳架两侧，装饰性绳纹沿服装固定，绳线不打结且身体轮廓分离", ["2 people", "open rope frame", "decorative rope pattern", "standing pose", "loose static ropes", "separated silhouettes"], people="双人", orientation="中性", role_slots=["前方角色", "侧方角色"], body_separation=True, contact_points=["手与框架", "腰部装饰绳", "肩部"], camera="全身", sequence="约束", rating="R18", intensity="强化", draw_prompt="two separate anime characters in one full-body wide shot inside an open decorative rope frame: both stand with clear posture, loose static rope patterns follow the clothing without tension, one character in front and one at the side; all limbs and faces visible", compatibility=["scene_rope_workshop", "scene_open_restraint_gallery"]),
+    _pose_preset("sm_rope_frame_standing", "SM/束缚", "绳架站姿", "两名角色站在开放式绳架两侧，装饰性绳纹沿服装固定，绳线不打结且身体轮廓分离", ["2 people", "open rope frame", "decorative rope pattern", "standing pose", "loose static ropes", "clearly separated figures"], people="双人", orientation="中性", role_slots=["前方角色", "侧方角色"], body_separation=True, contact_points=["手与框架", "腰部装饰绳", "肩部"], camera="全身", sequence="约束", rating="R18", intensity="强化", draw_prompt="two separate anime characters in one full-body wide shot inside an open decorative rope frame: both stand with clear posture, loose static rope patterns follow the clothing without tension, one character in front and one at the side; all limbs and faces visible", compatibility=["scene_rope_workshop", "scene_open_restraint_gallery"]),
 
     # 补充单人（5）
     _pose_preset("solo_crouch_side_glance", "单人构图", "低蹲侧望", "角色低蹲并转头从侧面看向镜头，膝盖与重心位置清楚", ["solo", "low crouch", "side glance", "weight on toes"], people="单人", orientation="单人", role_slots=["主体"], contact_points=["双脚与地面"], camera="全身", sequence="进行中", rating="普通", intensity="标准"),
@@ -3997,7 +4032,7 @@ _GROUP_PROMPT_SUFFIX = (
     "single continuous scene with anime rendering, "
     "every character has a fully independent complete body, "
     "opaque natural skin and clothing, "
-    "visible expressive faces, separate opaque bodies with clear silhouettes, "
+    "visible expressive faces, each body clearly separated and fully drawn, "
 )
 
 

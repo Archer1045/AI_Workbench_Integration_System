@@ -28,6 +28,15 @@ import {
   normalizePromptDocument,
 } from '../promptDocument';
 
+export type SharedBlockPosition = 'prefix' | 'suffix';
+
+export interface SharedTagBlock {
+  id: string;
+  name: string;
+  tags: string;
+  position: SharedBlockPosition;
+}
+
 export interface DrawGroup {
   id: string;
   prompt: string;
@@ -36,11 +45,13 @@ export interface DrawGroup {
   body_profile: PromptBodyProfile;
   count: number;
   enabled?: boolean;
+  sharedBlockIds?: string[];
 }
 
 export interface DrawPersistState {
   model: string;
   groups: DrawGroup[];
+  sharedBlocks: SharedTagBlock[];
   negativePrompt: string;
   width: number;
   height: number;
@@ -67,6 +78,7 @@ export const MAX_TOTAL_COUNT = drawConfig().max_total_count;
 interface DrawState {
   model: string;
   groups: DrawGroup[];
+  sharedBlocks: SharedTagBlock[];
   negativePrompt: string;
   width: number;
   height: number;
@@ -205,8 +217,21 @@ export function loadDrawState(): DrawPersistState | null {
         }
       }
     }
+    const sharedBlocks = Array.isArray(parsed.sharedBlocks)
+      ? parsed.sharedBlocks.filter((block): block is SharedTagBlock => {
+          const candidate = block as Partial<SharedTagBlock>;
+          return (
+            !!candidate &&
+            typeof candidate.id === 'string' &&
+            typeof candidate.name === 'string' &&
+            typeof candidate.tags === 'string' &&
+            (candidate.position === 'prefix' || candidate.position === 'suffix')
+          );
+        })
+      : [];
     return {
       model: typeof parsed.model === 'string' && parsed.model ? parsed.model : config.default_model,
+      sharedBlocks,
       groups: groups.map((group) => {
         const mode: PromptDocumentMode = sourceVersion === 1 ? 'legacy' : group.mode === 'structured' ? 'structured' : 'legacy';
         const document =
@@ -338,6 +363,7 @@ const drawDefaults = drawConfig();
 export const drawStore = useStore<DrawState>({
   model: saved?.model ?? drawDefaults.default_model,
   groups: saved?.groups ?? [createDrawGroup(defaultPrompt, 'group-1', 'legacy')],
+  sharedBlocks: saved?.sharedBlocks ?? [],
   negativePrompt: saved?.negativePrompt ?? drawDefaults.default_negative_prompt,
   width: saved?.width ?? drawDefaults.default_width,
   height: saved?.height ?? drawDefaults.default_height,
@@ -377,6 +403,7 @@ export function createDrawGroup(
       mode === 'legacy' ? createLegacyDocument(prompt) : createEmptyStructuredDocument(),
     count: drawConfig().group_count_min,
     enabled: true,
+    sharedBlockIds: [],
   };
 }
 
@@ -501,6 +528,44 @@ export function groupHasPrompt(group: DrawGroup): boolean {
     : !isPromptDocumentEmpty(group.prompt_document);
 }
 
+function splitTagList(value: string): string[] {
+  return value
+    .split(',')
+    .map((tag) => tag.trim())
+    .filter(Boolean);
+}
+
+function dedupeTags(tags: string[]): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const tag of tags) {
+    const key = tag.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(tag);
+  }
+  return result;
+}
+
+export function groupHasSharedBlocks(group: DrawGroup): boolean {
+  return (group.sharedBlockIds?.length ?? 0) > 0;
+}
+
+export function composeGroupPrompt(group: DrawGroup, blocks: SharedTagBlock[]): string {
+  if (!group.sharedBlockIds?.length) return group.prompt.trim();
+  const referenced = group.sharedBlockIds
+    .map((id) => blocks.find((block) => block.id === id))
+    .filter((block): block is SharedTagBlock => !!block);
+  const prefixTags = referenced
+    .filter((block) => block.position === 'prefix')
+    .flatMap((block) => splitTagList(block.tags));
+  const suffixTags = referenced
+    .filter((block) => block.position === 'suffix')
+    .flatMap((block) => splitTagList(block.tags));
+  const merged = [...prefixTags, ...splitTagList(group.prompt), ...suffixTags];
+  return dedupeTags(merged).join(', ');
+}
+
 export function updateGroupCount(id: string, count: number): void {
   const config = drawConfig();
   const clamped = Math.min(
@@ -521,6 +586,44 @@ export function updateGroupCount(id: string, count: number): void {
     return;
   }
   drawStore.groups = drawStore.groups.map((group) => (group.id === id ? { ...group, count: clamped } : group));
+}
+
+function nextSharedBlockId(): string {
+  return `block-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+}
+
+export function addSharedBlock(): SharedTagBlock {
+  const block: SharedTagBlock = {
+    id: nextSharedBlockId(),
+    name: `共享块 ${drawStore.sharedBlocks.length + 1}`,
+    tags: '',
+    position: 'prefix',
+  };
+  drawStore.sharedBlocks = [...drawStore.sharedBlocks, block];
+  return block;
+}
+
+export function updateSharedBlock(
+  id: string,
+  patch: Partial<Omit<SharedTagBlock, 'id'>>,
+): void {
+  drawStore.sharedBlocks = drawStore.sharedBlocks.map((block) =>
+    block.id === id ? { ...block, ...patch } : block,
+  );
+}
+
+export function removeSharedBlock(id: string): void {
+  drawStore.sharedBlocks = drawStore.sharedBlocks.filter((block) => block.id !== id);
+  drawStore.groups = drawStore.groups.map((group) => ({
+    ...group,
+    sharedBlockIds: (group.sharedBlockIds || []).filter((blockId) => blockId !== id),
+  }));
+}
+
+export function setGroupSharedBlocks(groupId: string, blockIds: string[]): void {
+  drawStore.groups = drawStore.groups.map((group) =>
+    group.id === groupId ? { ...group, sharedBlockIds: blockIds } : group,
+  );
 }
 
 export function updateGroupEnabled(id: string, enabled: boolean): void {
@@ -631,9 +734,16 @@ export async function runDraw(): Promise<void> {
   }
   if (!(await validatePrompts())) return;
   const groups: DrawGroupInput[] = drawStore.groups
-    .filter((group) => group.enabled !== false && groupHasPrompt(group))
+    .filter((group) => {
+      if (group.enabled === false) return false;
+      if (group.mode === 'structured') return groupHasPrompt(group);
+      return groupHasPrompt(group) || groupHasSharedBlocks(group);
+    })
     .map((group) => ({
-      prompt: group.prompt.trim(),
+      prompt:
+        group.mode === 'legacy'
+          ? composeGroupPrompt(group, drawStore.sharedBlocks)
+          : group.prompt.trim(),
       prompt_document: documentForGroupRequest(group, drawStore.negativePrompt),
       count: Math.min(
         Math.max(config.group_count_min, group.count),

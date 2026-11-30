@@ -336,7 +336,7 @@ SCENE_PRESETS = [
         camera="中景",
         lighting="柔光",
         contact_points=["手部"],
-        draw_prompt="a calm sensory chamber with a static blindfold, soft tactile panels and restrained neon accents, two characters with clear silhouettes",
+        draw_prompt="a calm sensory chamber with a static blindfold, soft tactile panels and restrained neon accents, two characters with clearly drawn figures",
     ),
     _scene(
         "scene_sensory_pod",
@@ -599,7 +599,7 @@ SCENE_PRESETS = [
         camera="中景",
         lighting="柔光",
         contact_points=["软垫", "手与框架"],
-        draw_prompt="a calm rope-art workshop with padded flooring, a wooden display frame and neatly stored decorative ropes, two characters with loose static rope patterns and clear silhouettes",
+        draw_prompt="a calm rope-art workshop with padded flooring, a wooden display frame and neatly stored decorative ropes, two characters with loose static rope patterns and clearly drawn figures",
     ),
     _scene(
         "scene_open_restraint_gallery",
@@ -755,7 +755,7 @@ SCENE_PRESETS = [
         people="双人",
         orientation="男女",
         contact_points=["石阶", "手部"],
-        draw_prompt="a quiet night shrine with stone steps, a torii gate and warm paper lanterns, two humanoid characters in a theatrical tableau with clear silhouettes",
+        draw_prompt="a quiet night shrine with stone steps, a torii gate and warm paper lanterns, two humanoid characters in a theatrical tableau with clearly drawn figures",
     ),
     _scene(
         "scene_space_deck",
@@ -811,7 +811,7 @@ SCENE_PRESETS = [
         camera="全景",
         lighting="冷光",
         contact_points=["池边", "水面倒影"],
-        draw_prompt="an underground pool with industrial concrete, calm water reflections and linear light strips, two characters posed on the pool edge with clear silhouettes",
+        draw_prompt="an underground pool with industrial concrete, calm water reflections and linear light strips, two characters posed on the pool edge with clearly drawn figures",
     ),
     _scene(
         "scene_glass_ballroom",
@@ -841,7 +841,7 @@ SCENE_PRESETS = [
         people="双人",
         orientation="女女",
         contact_points=["石径", "手部"],
-        draw_prompt="a glass greenhouse at night with glowing plants and a wet stone path, two humanoid characters in a theatrical composition with clear silhouettes",
+        draw_prompt="a glass greenhouse at night with glowing plants and a wet stone path, two humanoid characters in a theatrical composition with clearly drawn figures",
     ),
 
     # 场景扩充批次（32）
@@ -937,7 +937,7 @@ SCENE_PRESETS = [
         lighting="柔光",
         role_slots=["主位角色", "侍从角色"],
         contact_points=["池边", "石阶", "手部"],
-        draw_prompt="a luxurious royal bath hall with tiered pools, carved stone steps and a raised dais, two characters in a composed servant-and-ruler tableau with clear silhouettes",
+        draw_prompt="a luxurious royal bath hall with tiered pools, carved stone steps and a raised dais, two characters in a composed servant-and-ruler tableau with clearly drawn figures",
     ),
     _scene(
         "scene_masked_auction_chamber",
@@ -979,7 +979,7 @@ SCENE_PRESETS = [
         lighting="柔光",
         role_slots=["引导角色", "感官角色"],
         contact_points=["烛台", "软垫", "手部"],
-        draw_prompt="a warm tactile room filled with candles, layered textiles and arranged sensory tools, two characters in a calm guided pose with clear silhouettes",
+        draw_prompt="a warm tactile room filled with candles, layered textiles and arranged sensory tools, two characters in a calm guided pose with clearly drawn figures",
     ),
     _scene(
         "scene_aroma_steam_capsule",
@@ -1033,7 +1033,7 @@ SCENE_PRESETS = [
         camera="中景",
         lighting="暗场",
         contact_points=["沙发", "悬挂带", "手部"],
-        draw_prompt="a private leather lounge with a dark sofa, broad hanging straps and low lighting, two characters seated and standing with clear silhouettes",
+        draw_prompt="a private leather lounge with a dark sofa, broad hanging straps and low lighting, two characters seated and standing with clearly drawn figures",
     ),
     _scene(
         "scene_chrome_harness_bar",
@@ -1098,7 +1098,7 @@ SCENE_PRESETS = [
         camera="全景",
         lighting="冷光",
         contact_points=["悬浮平台", "磁环", "手部"],
-        draw_prompt="a magnetic levitation chamber with a floating central platform and luminous ring field, two characters floating apart with stable anatomy and clear silhouettes",
+        draw_prompt="a magnetic levitation chamber with a floating central platform and luminous ring field, two characters floating apart with stable anatomy and clearly drawn figures",
     ),
     _scene(
         "scene_servo_suspension_bay",
@@ -1176,7 +1176,7 @@ SCENE_PRESETS = [
         camera="全景",
         lighting="霓虹",
         contact_points=["水池", "珊瑚柱", "手部"],
-        draw_prompt="a dreamlike coral grotto with organic pillars, shallow water and soft reflected light, two humanoid characters posed apart with clear silhouettes",
+        draw_prompt="a dreamlike coral grotto with organic pillars, shallow water and soft reflected light, two humanoid characters posed apart with clearly drawn figures",
     ),
     _scene(
         "scene_alien_crystal_nest",

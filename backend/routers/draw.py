@@ -39,7 +39,11 @@ from comfy_worker import (
     list_loras,
 )
 from routers.chat import translate_text
-from routers.settings_router import content_restriction_enabled, visual_review_enabled
+from routers.settings_router import (
+    content_restriction_enabled,
+    people_guard_enabled,
+    visual_review_enabled,
+)
 
 router = APIRouter()
 
@@ -189,6 +193,7 @@ def _generate_with_error_retries(
     lora_strength_model: float,
     lora_strength_clip: float,
     lora_strengths: dict | None,
+    character_regions: list[dict] | None = None,
 ) -> dict:
     """生成单张候选图，只对生成异常做有限重试。"""
     last_error: Exception | None = None
@@ -207,6 +212,7 @@ def _generate_with_error_retries(
                 lora_strength_model=lora_strength_model,
                 lora_strength_clip=lora_strength_clip,
                 lora_strengths=lora_strengths,
+                character_regions=character_regions,
             )
         except Exception as exc:  # noqa: BLE001
             last_error = exc
@@ -232,22 +238,73 @@ def _strengthen_people_prompt(prompt: str, expected: int) -> str:
     """为人数或群交姿势不符的重试候选补充构图约束。
 
     2026-11-19 实测：exactly N people / every character has exactly one head /
-    no extra people 这类硬计数会诱发多余的半透明分身，甚至把画面画成无头人台，
-    这里只保留描述性的构图约束。
+    no extra people 这类硬计数会诱发多余的半透明分身，甚至把画面画成无头人台。
+
+    2026-11-24 实测：clear separated silhouettes / opaque bodies / clear gaps
+    会把重试候选画成剪影或留白；而 {expected} ... one continuous wide shot
+    又会把画面排成 2x2 多格拼图。因此这里只保留"单场景、实心、画清楚"的
+    描述，数量与排版词全部去掉。
     """
-    body = "body" if expected == 1 else "bodies"
     suffix = (
-        f"{expected} fully visible distinct {body} in one continuous wide shot, "
-        "clear separated silhouettes, opaque bodies, "
-        "preserve every specified character position, contact point, and action, "
-        "separate bodies with clear gaps"
+        "one single scene, all characters in the same continuous setting, "
+        "fully visible and clearly drawn, "
+        "preserve every specified character position, contact point, and action"
     )
     return f"{prompt.rstrip(' ,')}, {suffix}"
 
 
+COLLAGE_NEGATIVE_TAGS = (
+    "(collage:1.5), (split screen:1.5), (2x2 grid:1.5), "
+    "(multiple panels:1.5), (comic panel:1.5), (picture in picture:1.5)"
+)
+
+
+def _strengthen_negative_prompt(negative_prompt: str) -> str:
+    """重试时压制多格拼图：模型会把"多个身体"理解成排版而不是同场景人物。"""
+    if "collage" in (negative_prompt or "").lower():
+        return negative_prompt
+    return f"{(negative_prompt or '').rstrip(' ,')}, {COLLAGE_NEGATIVE_TAGS}"
+
+
+def _normalize_character_regions(raw) -> list[dict] | None:
+    """校验并规整角色分区参数，坐标一律归一化到 0-1。
+
+    分区模式用于双人多角色场景：每个角色只在自己的区域生效，
+    避免全局文本编码把两套外观混在一起。
+    """
+    if not isinstance(raw, list) or not raw:
+        return None
+    regions: list[dict] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("prompt") or "").strip()
+        if not text:
+            continue
+        try:
+            x = float(item.get("x", 0.0))
+            y = float(item.get("y", 0.0))
+            w = float(item.get("w", 0.5))
+            h = float(item.get("h", 1.0))
+            strength = float(item.get("strength", 1.0))
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(
+                status_code=400,
+                detail="character_regions 的坐标与强度必须是数字",
+            ) from exc
+        if w <= 0 or h <= 0 or x < 0 or y < 0 or x + w > 1.0001 or y + h > 1.0001:
+            raise HTTPException(
+                status_code=400,
+                detail="character_regions 的区域必须落在画面内且宽高大于 0",
+            )
+        regions.append(
+            {"prompt": text, "x": x, "y": y, "w": w, "h": h, "strength": strength}
+        )
+    return regions or None
+
+
 # 镜像、拼接、角色设定图会让同一个角色出现多次，不能按多人判定。
-_MULTI_VIEW_MARKERS = (
-    "reflection",
+_MULTI_VIEW_MARKERS = (    "reflection",
     "mirror",
     "multiple views",
     "character sheet",
@@ -457,9 +514,14 @@ def _generate_with_people_guard(
     lora_strength_model: float,
     lora_strength_clip: float,
     lora_strengths: dict | None,
+    character_regions: list[dict] | None = None,
 ) -> tuple[dict, dict | None, dict | None]:
     """生成图片，并在多人提示词人数不符时换 seed 和增强提示重试。"""
-    expected = _expected_count(prompt)
+    # 分区模式下每个分区就是一个角色，期望人数直接取有效分区数。
+    region_count = len(
+        [r for r in (character_regions or []) if str(r.get("prompt") or "").strip()]
+    )
+    expected = region_count if region_count >= 1 else _expected_count(prompt)
     result = _generate_with_error_retries(
         prompt,
         negative_prompt,
@@ -473,6 +535,7 @@ def _generate_with_people_guard(
         lora_strength_model,
         lora_strength_clip,
         lora_strengths,
+        character_regions=character_regions,
     )
     review = _maybe_visual_review(result.get("saved_path"), prompt)
     if expected is None or expected < 1:
@@ -507,12 +570,13 @@ def _generate_with_people_guard(
         ]
         current_seed = result.get("seed", seed)
         retry_prompt = _strengthen_people_prompt(prompt, expected)
+        retry_negative = _strengthen_negative_prompt(negative_prompt)
         for attempt in range(2, MAX_GROUP_CANDIDATES + 1):
             candidate_seed = _new_retry_seed(current_seed)
             try:
                 candidate_result = _generate_with_error_retries(
                     retry_prompt,
-                    negative_prompt,
+                    retry_negative,
                     width,
                     height,
                     steps,
@@ -523,6 +587,7 @@ def _generate_with_people_guard(
                     lora_strength_model,
                     lora_strength_clip,
                     lora_strengths,
+                    character_regions=character_regions,
                 )
             except Exception as exc:  # noqa: BLE001
                 guard.setdefault("candidate_errors", []).append(
@@ -586,11 +651,12 @@ def _generate_with_people_guard(
         guard["reason"] = failure_reason
         current_seed = _new_retry_seed(current_seed)
         retry_prompt = _strengthen_people_prompt(prompt, expected)
+        retry_negative = _strengthen_negative_prompt(negative_prompt)
         previous_result = result
         try:
             result = _generate_with_error_retries(
                 retry_prompt,
-                negative_prompt,
+                retry_negative,
                 width,
                 height,
                 steps,
@@ -601,6 +667,7 @@ def _generate_with_people_guard(
                 lora_strength_model,
                 lora_strength_clip,
                 lora_strengths,
+                character_regions=character_regions,
             )
         except Exception as exc:  # noqa: BLE001
             guard["passed"] = False
@@ -646,6 +713,7 @@ def _generate_and_record(
     lora_strength_clip: float = config.DRAW_DEFAULT_LORA_STRENGTH_CLIP,
     lora_strengths: dict | None = None,
     prompt_document_json: str = "{}",
+    character_regions: list[dict] | None = None,
 ) -> dict:
     """生成一张满足人数守门的图，并写入一条数据库记录。"""
     prompt, negative_prompt = _prepare_prompts(prompt, negative_prompt)
@@ -681,6 +749,7 @@ def _generate_and_record(
             lora_strength_model,
             lora_strength_clip,
             lora_strengths,
+            character_regions=character_regions,
         )
         duration = round(time.time() - started, 2)
         database.finish_draw(
@@ -690,6 +759,9 @@ def _generate_and_record(
             result.get("image_url"),
             result.get("seed"),
             "success",
+            review_json=(
+                json.dumps(review, ensure_ascii=False) if review is not None else None
+            ),
         )
         output = {
             **result,
@@ -749,6 +821,7 @@ def _run_batch(job_id: str, groups: list[dict], generation_config: dict) -> None
                     ),
                     generation_config.get("lora_strengths"),
                     prompt_document_json=group.get("prompt_document_json", "{}"),
+                    character_regions=group.get("character_regions"),
                 )
                 results.append(result)
                 done += 1
@@ -1000,30 +1073,10 @@ def _resolve_draw_document(
 
 
 def _expected_count(prompt: str) -> int | None:
-    """从提示词中解析期望角色数：优先按性别汇总，再识别 people 数量词。"""
-    lowered = prompt.lower().replace(" ", "")
-    girl_counts: set[int] = set()
-    boy_counts: set[int] = set()
-    for match in re.finditer(r"(\d+)(girls?|boys?|women?|men?)", lowered):
-        value = int(match.group(1))
-        if match.group(2).startswith(("girl", "woman")):
-            girl_counts.add(value)
-        else:
-            boy_counts.add(value)
-    if len(girl_counts) > 1 or len(boy_counts) > 1:
-        # 人数标签自相矛盾（如 1girl 与 2girls 并存）时不做守门，避免默默按最大值判定。
-        return None
-    girl = max(girl_counts, default=0)
-    boy = max(boy_counts, default=0)
-    total = girl + boy
-    if total > 0:
-        if "solo" in lowered and total != 1:
-            return None
-        return total
-    if "solo" in lowered:
-        return 1
+    """从提示词中解析期望角色数：显式人数声明优先，其次按性别标签汇总。"""
     lowered_text = prompt.lower()
     word_numbers = {
+        "one": 1,
         "two": 2,
         "three": 3,
         "four": 4,
@@ -1034,16 +1087,53 @@ def _expected_count(prompt: str) -> int | None:
         "nine": 9,
         "ten": 10,
     }
-    match = re.search(
+    # 显式人数声明（exactly two people / 3 characters / two separate bodies）
+    # 优先级高于 1girl、1boy 这类性别标签的汇总，避免双人图被按单侧标签误判。
+    explicit = re.search(
         r"(?:exactly\s+)?(\d+|[a-z]+)\s+(?:separate\s+)?"
-        r"(?:people|women|men|characters)",
+        r"(?:people|characters|persons|bodies|wom[ae]n|m[ae]n)",
         lowered_text,
     )
-    if match:
-        raw = match.group(1)
+    if explicit:
+        raw = explicit.group(1)
         value = int(raw) if raw.isdigit() else word_numbers.get(raw)
         if value:
             return value
+
+    lowered = lowered_text.replace(" ", "")
+    girl_counts: set[int] = set()
+    boy_counts: set[int] = set()
+    # 数词与角色词之间允许形容词（2 kneeling females / one adult woman），
+    # 覆盖预设里的自然语言写法和 1girl 这类贴合写法两种形态；
+    # 只认数字与数词，避免 and/with 这类连接词把后面的数词吞掉。
+    gender_pattern = re.compile(
+        r"(\d+|one|two|three|four|five|six|seven|eight|nine|ten)"
+        r"\s*(?:[a-z-]+\s+){0,2}(girls?|wom[ae]n|females?|boys?|m[ae]n|males?)"
+    )
+    for match in gender_pattern.finditer(lowered_text):
+        raw = match.group(1)
+        value = int(raw) if raw.isdigit() else word_numbers.get(raw)
+        if not value:
+            continue
+        if match.group(2).startswith(("girl", "wom", "female")):
+            girl_counts.add(value)
+        else:
+            boy_counts.add(value)
+    if len(girl_counts) > 1 or len(boy_counts) > 1:
+        # 人数标签自相矛盾（如 1girl 与 2girls 并存）时不做守门，避免默默按最大值判定。
+        return None
+    girl = max(girl_counts, default=0)
+    boy = max(boy_counts, default=0)
+    if "shota" in lowered_text:
+        # 裸 shota / onee-shota 表示一名正太；与 1boy 并存时取最大值而不是相加。
+        boy = max(boy, 1)
+    total = girl + boy
+    if total > 0:
+        if "solo" in lowered and total != 1:
+            return None
+        return total
+    if "solo" in lowered:
+        return 1
     if "threesome" in lowered_text:
         return 3
     if "foursome" in lowered_text:
@@ -1056,18 +1146,44 @@ def _expected_count(prompt: str) -> int | None:
 def _expected_gender_counts(prompt: str) -> tuple[int | None, int | None]:
     """从提示词解析明确的女性/男性数量，无法确认的一侧返回 None。"""
     lowered = prompt.lower()
+    word_numbers = {
+        "one": 1,
+        "two": 2,
+        "three": 3,
+        "four": 4,
+        "five": 5,
+        "six": 6,
+        "seven": 7,
+        "eight": 8,
+        "nine": 9,
+        "ten": 10,
+    }
+    number_token = r"(\d+|one|two|three|four|five|six|seven|eight|nine|ten)"
     female = 0
     male = 0
     female_seen = False
     male_seen = False
-    for raw in re.findall(r"(\d+)\s*(?:girls?|women?|females?)", lowered):
-        female = max(female, int(raw))
-        female_seen = True
-    for raw in re.findall(
-        r"(\d+)\s*(?:[a-z-]+\s+){0,2}(?:boys?|men|males?)",
+    for match in re.finditer(
+        number_token + r"\s*(?:[a-z-]+\s+){0,2}(?:girls?|wom[ae]n|females?)",
         lowered,
     ):
-        male = max(male, int(raw))
+        raw = match.group(1)
+        value = int(raw) if raw.isdigit() else word_numbers.get(raw)
+        if value:
+            female = max(female, value)
+            female_seen = True
+    for match in re.finditer(
+        number_token + r"\s*(?:[a-z-]+\s+){0,2}(?:boys?|m[ae]n|males?|shotas?)",
+        lowered,
+    ):
+        raw = match.group(1)
+        value = int(raw) if raw.isdigit() else word_numbers.get(raw)
+        if value:
+            male = max(male, value)
+            male_seen = True
+    if "shota" in lowered:
+        # 裸 shota / onee-shota 表示一名正太，与 1boy 并存时取最大值而不是相加。
+        male = max(male, 1)
         male_seen = True
     return (
         female if female_seen else None,
@@ -1431,7 +1547,12 @@ def _independent_count(
     return count, "", representative
 
 
-def _review_image(path: Path, expected: int | None, prompt: str) -> dict:
+def _review_image(
+    path: Path,
+    expected: int | None,
+    prompt: str,
+    skip_crops: bool = False,
+) -> dict:
     """复核生成图，并用独立计数模型和局部图片做失败关闭式共识校验。"""
     encoded = base64.b64encode(path.read_bytes()).decode("ascii")
     counter_encoded = _encode_counter_image(path)
@@ -1650,6 +1771,15 @@ def _review_image(path: Path, expected: int | None, prompt: str) -> dict:
         )
         return result
 
+    if skip_crops:
+        # 轻量人数守门只做详细复核与独立计数，不跑左右裁图，省掉两次 VLM 调用。
+        result.update(
+            ok=True,
+            count_consensus=True,
+            review_status="auto_passed",
+        )
+        return result
+
     crop_counts: dict[str, int | None] = {}
     crop_errors: dict[str, str] = {}
     try:
@@ -1705,9 +1835,24 @@ def _review_image(path: Path, expected: int | None, prompt: str) -> dict:
     return result
 
 
-def _maybe_visual_review(image_path: str | None, prompt: str) -> dict | None:
-    """生成后视觉复核入口：开关关闭或忙碌时跳过。"""
-    if not image_path or not Path(image_path).exists() or not visual_review_enabled():
+def _maybe_visual_review(
+    image_path: str | None,
+    prompt: str,
+    for_people_only: bool = False,
+) -> dict | None:
+    """生成后视觉复核入口：内容复核关闭时，人数守门可单独开启轻量复核。"""
+    if not image_path or not Path(image_path).exists():
+        return None
+    if for_people_only:
+        if not people_guard_enabled():
+            return None
+        light = True
+    elif visual_review_enabled():
+        light = False
+    elif people_guard_enabled():
+        # 内容复核关闭而人数守门开启时，自动降级为轻量复核。
+        light = True
+    else:
         return None
     other_tasks = [task for task in task_state.running_tasks() if task["type"] != "draw"]
     if other_tasks:
@@ -1719,7 +1864,12 @@ def _maybe_visual_review(image_path: str | None, prompt: str) -> dict | None:
             "message": f"有其他项目正在运行（{labels}），已跳过视觉复核",
         }
     try:
-        return _review_image(Path(image_path), _expected_count(prompt), prompt)
+        return _review_image(
+            Path(image_path),
+            _expected_count(prompt),
+            prompt,
+            skip_crops=light,
+        )
     except Exception as exc:  # noqa: BLE001
         return {
             "ok": False,
@@ -1960,12 +2110,24 @@ def draw_batch(payload: dict = Body(...)):
             group.get("prompt_document"),
             fallback_negative,
         )
+        character_regions = _normalize_character_regions(group.get("character_regions"))
+        if character_regions:
+            declared = _expected_count(prompt)
+            if declared is not None and declared != len(character_regions):
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"分区数量 {len(character_regions)} 与提示词声明的人数 "
+                        f"{declared} 不一致"
+                    ),
+                )
         groups.append(
             {
                 "prompt": prompt,
                 "negative_prompt": group_negative,
                 "prompt_document_json": document_json,
                 "count": count,
+                "character_regions": character_regions,
             }
         )
 

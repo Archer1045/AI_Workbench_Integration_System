@@ -72,7 +72,7 @@ def test_preset_composition_uses_short_pose_prompt_by_default(client):
     prompt = response.json()["prompt"]
     assert "triangular formation" in prompt
     assert "single continuous scene with anime rendering" not in prompt
-    assert "separate opaque bodies with clear silhouettes" in prompt
+    assert "each character drawn as a separate complete figure with solid skin and clothing" in prompt
 
 
 def test_daily_pose_batch_adds_21_unique_non_previewed_presets():

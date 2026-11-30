@@ -19,6 +19,7 @@ export default function SettingsPanel() {
   const [retentionDays, setRetentionDays] = useState(settingsConfig.data_retention_default);
   const [retentionSaving, setRetentionSaving] = useState(false);
   const [visualReview, setVisualReview] = useState(true);
+  const [peopleGuard, setPeopleGuard] = useState(false);
   const [vlmModel, setVlmModel] = useState('');
   const [cleaning, setCleaning] = useState(false);
   const [backups, setBackups] = useState<BackupItem[]>([]);
@@ -55,15 +56,17 @@ export default function SettingsPanel() {
       api.get<ServiceSupervision>('/settings/service-supervision'),
       api.get<{ days: number }>('/settings/data-retention'),
       api.get<{ enabled: boolean }>('/settings/visual-review'),
+      api.get<{ enabled: boolean }>('/settings/people-guard'),
       api.get<{ model: string }>('/settings/vlm-model'),
       api.get<{ items: BackupItem[] }>('/system/backups'),
       api.get<{ enabled: boolean }>('/settings/prompt-semantic-check'),
     ])
-      .then(([sup, retention, visual, vlm, backupList, semantic]) => {
+      .then(([sup, retention, visual, guard, vlm, backupList, semantic]) => {
         if (cancelled) return;
         setSupervision(sup.data);
         setRetentionDays(retention.data.days);
         setVisualReview(Boolean(visual.data.enabled));
+        setPeopleGuard(Boolean(guard.data.enabled));
         setVlmModel(vlm.data.model);
         setBackups(backupList.data.items || []);
         setSemanticCheck(Boolean(semantic.data.enabled));
@@ -121,6 +124,16 @@ export default function SettingsPanel() {
       await api.post('/settings/visual-review', { enabled: checked });
     } catch {
       setVisualReview(!checked);
+      message.error('保存失败');
+    }
+  };
+
+  const togglePeopleGuard = async (checked: boolean) => {
+    setPeopleGuard(checked);
+    try {
+      await api.post('/settings/people-guard', { enabled: checked });
+    } catch {
+      setPeopleGuard(!checked);
       message.error('保存失败');
     }
   };
@@ -278,6 +291,12 @@ export default function SettingsPanel() {
               <span className="setting-label">生成后视觉复核</span>
             </Tooltip>
             <Switch checked={visualReview} onChange={(checked) => void toggleVisualReview(checked)} />
+          </div>
+          <div className="setting-field">
+            <Tooltip title="按提示词期望人数校验出图，不一致会重试；与视觉复核相互独立。">
+              <span className="setting-label">人数守门</span>
+            </Tooltip>
+            <Switch checked={peopleGuard} onChange={(checked) => void togglePeopleGuard(checked)} />
           </div>
           <div className="setting-field">
             <Tooltip title="开启后提示词校验会额外调用本地模型检查规则引擎难以发现的隐性语义冲突（默认关闭，会增加校验耗时）。">

@@ -61,6 +61,8 @@ interface DrawGenerationSettingsPanelProps {
   onLoraDelete: (item: LoraItem) => void;
   visualReview: boolean;
   onVisualReviewChange: (checked: boolean) => void;
+  peopleGuard: boolean;
+  onPeopleGuardChange: (checked: boolean) => void;
   validationText: string;
 }
 
@@ -99,6 +101,8 @@ export default function DrawGenerationSettingsPanel({
   onLoraDelete,
   visualReview,
   onVisualReviewChange,
+  peopleGuard,
+  onPeopleGuardChange,
   validationText,
 }: DrawGenerationSettingsPanelProps) {
   return (
@@ -242,6 +246,16 @@ export default function DrawGenerationSettingsPanel({
           </div>
         </div>
         <Switch checked={visualReview} onChange={onVisualReviewChange} />
+      </section>
+
+      <section className="draw-settings-section draw-settings-review">
+        <div>
+          <span className="setting-label">人数守门</span>
+          <div className="help">
+            <InfoCircleOutlined /> 按提示词期望人数校验出图，不一致会重试；与视觉复核相互独立。
+          </div>
+        </div>
+        <Switch checked={peopleGuard} onChange={onPeopleGuardChange} />
       </section>
 
       {validationText ? (

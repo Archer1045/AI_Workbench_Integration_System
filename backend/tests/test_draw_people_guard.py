@@ -57,6 +57,51 @@ def test_expected_gender_counts_parse_group_roles() -> None:
     ) == (1, 3)
 
 
+def test_expected_count_prefers_explicit_people_over_gender_tags() -> None:
+    # 触发样本 record 18885：1girl + shota + exactly two people 实际要求两人。
+    assert (
+        _expected_count("1girl, shota, exactly two people, two separate bodies, sex") == 2
+    )
+    assert _expected_count("solo, 1girl") == 1
+
+
+def test_expected_count_counts_bare_shota_as_male() -> None:
+    assert _expected_count("1girl, shota, fellatio") == 2
+    assert _expected_count("onee-shota, 1girl") == 2
+    assert _expected_count("1boy, shota") == 1
+
+
+def test_expected_gender_counts_counts_shota_as_male() -> None:
+    assert draw_module._expected_gender_counts("1girl, shota") == (1, 1)
+    assert draw_module._expected_gender_counts("1girl, onee-shota") == (1, 1)
+    assert draw_module._expected_gender_counts("1girl, 2boys") == (1, 2)
+
+
+def test_expected_count_keeps_conflicting_gender_tags_unknown() -> None:
+    assert _expected_count("1girl, 2girls, sex") is None
+
+
+def test_expected_count_parses_natural_language_role_phrases() -> None:
+    # 数词与角色词之间允许形容词：预设里的 natural language 写法和真人手写提示词都是这种形态。
+    assert _expected_count("two adult anime women") == 2
+    assert _expected_count("one adult woman") == 1
+    assert _expected_count("1 male standing between 2 kneeling females") == 3
+    assert (
+        _expected_count(
+            "all adult anime characters, one adult woman and two adult men, "
+            "in one continuous scene"
+        )
+        == 3
+    )
+
+
+def test_expected_gender_counts_parses_natural_language_role_phrases() -> None:
+    assert draw_module._expected_gender_counts("two adult anime women") == (2, None)
+    assert draw_module._expected_gender_counts(
+        "one adult woman and two adult men"
+    ) == (1, 2)
+
+
 def test_review_image_flags_missing_expected_female(monkeypatch, tmp_path: Path) -> None:
     image_path = tmp_path / "candidate.png"
     image_path.write_bytes(b"fake-png")
@@ -610,9 +655,8 @@ def test_group_pose_presets_have_draw_prompt() -> None:
     assert group_presets
     for preset in group_presets:
         assert str(preset.get("draw_prompt") or "").strip(), preset.get("id")
-        assert "exactly" in str(preset["draw_prompt"]).lower() or "or more" in str(
-            preset["draw_prompt"]
-        ).lower() or "multiple" in str(preset["draw_prompt"]).lower(), preset.get("id")
+        # draw_prompt 必须能解析出明确人数：显式人数声明或「数词 + 角色词」写法。
+        assert _expected_count(str(preset["draw_prompt"])) in (3, 4), preset.get("id")
 
 
 def test_group_pose_presets_have_explicit_people_pose_action_and_composition() -> None:
@@ -626,8 +670,23 @@ def test_group_pose_presets_have_explicit_people_pose_action_and_composition() -
         prompt = str(preset.get("draw_prompt") or "").lower()
         preset_id = str(preset.get("id"))
         assert _expected_count(prompt) in (3, 4), preset_id
-        assert "separate " in prompt, preset_id
-        assert "wide shot" in prompt, preset_id
+        assert "separate" in prompt or "separated" in prompt, preset_id
+        # 人物可见性与构图：新的自然语言 preset 用 wide shot / side view / all three 描述。
+        assert any(
+            marker in prompt
+            for marker in (
+                "wide shot",
+                "side view",
+                "all three",
+                "three complete bodies",
+                "three faces",
+                "three bodies",
+                "three separate",
+                "four separate",
+                "four people",
+                "four women",
+            )
+        ), preset_id
         if preset_id.startswith("threesome_mmf_") and preset_id.endswith("_r18"):
             assert "one adult woman" in prompt, preset_id
             assert "two adult men" in prompt, preset_id
@@ -669,11 +728,11 @@ def test_group_pose_presets_have_explicit_people_pose_action_and_composition() -
                 "both pairs",
             )
         ), preset_id
-        assert "no extra people" in prompt, preset_id
-        assert "no missing people" in prompt, preset_id
-        assert "no merged bodies" in prompt, preset_id
+        # 新版文案用「每个角色独立完整身体 + 分离轮廓」表达不合并、不增生，
+        # 不再用 no extra people / exactly one head 这类硬计数（会诱发分身）。
+        assert "every character has a fully independent complete body" in prompt, preset_id
+        assert "clearly drawn" in prompt or "clearly separated" in prompt, preset_id
         assert "single continuous scene" in prompt, preset_id
-        assert "exactly one head, two arms, and two legs" in prompt, preset_id
 
 
 def test_train_line_uses_gangbang_queue_wording() -> None:
@@ -752,10 +811,9 @@ def test_people_guard_retries_with_new_seed_and_strengthened_prompt(monkeypatch)
     )
 
     assert [call["seed"] for call in calls] == [123, 777, 888]
-    assert "exactly 3 separate people" in calls[1]["prompt"]
+    assert "fully visible and clearly drawn" in calls[1]["prompt"]
     assert "preserve every specified character position" in calls[1]["prompt"]
-    assert "do not change the pose or roles" in calls[1]["prompt"]
-    assert "exactly 3 separate people" in calls[2]["prompt"]
+    assert "fully visible and clearly drawn" in calls[2]["prompt"]
     assert result["seed"] == 777
     assert review and review["ok"] is True
     assert guard is not None
@@ -920,9 +978,9 @@ def test_generation_error_retry_does_not_count_as_people_guard_retry(monkeypatch
 
     assert [call["seed"] for call in calls] == [123, 123, 777, 888]
     assert calls[0]["prompt"] == calls[1]["prompt"]
-    assert "exactly 3 separate people" not in calls[1]["prompt"]
-    assert "exactly 3 separate people" in calls[2]["prompt"]
-    assert "exactly 3 separate people" in calls[3]["prompt"]
+    assert "fully visible and clearly drawn" not in calls[1]["prompt"]
+    assert "fully visible and clearly drawn" in calls[2]["prompt"]
+    assert "fully visible and clearly drawn" in calls[3]["prompt"]
     assert result["seed"] == 777
     assert review and review["ok"] is True
     assert guard is not None
@@ -1077,8 +1135,8 @@ def test_multiple_same_triggers_retry_and_passes_after_clean_candidate(monkeypat
     )
 
     assert [call["seed"] for call in calls] == [123, 999, 1000]
-    assert "no duplicated characters" in calls[1]["prompt"]
-    assert "no duplicated characters" in calls[2]["prompt"]
+    assert "fully visible and clearly drawn" in calls[1]["prompt"]
+    assert "fully visible and clearly drawn" in calls[2]["prompt"]
     assert result["seed"] == 999
     assert review and review["ok"] is True
     assert guard is not None
@@ -1369,3 +1427,60 @@ def test_non_group_prompt_uses_single_candidate(monkeypatch) -> None:
     assert guard["retries"] == 0
     assert guard["passed"] is True
     assert "candidate_count" not in guard
+
+
+def test_normalize_character_regions_accepts_normalized_values() -> None:
+    regions = draw_module._normalize_character_regions(
+        [
+            {"prompt": "girl A, red hair", "x": 0.0, "y": 0.0, "w": 0.5, "h": 1.0},
+            {"prompt": "girl B, blue hair", "x": 0.5, "y": 0.0, "w": 0.5, "h": 1.0, "strength": 1.2},
+        ]
+    )
+    assert regions is not None
+    assert [r["prompt"] for r in regions] == ["girl A, red hair", "girl B, blue hair"]
+    assert regions[1]["strength"] == 1.2
+    assert draw_module._normalize_character_regions([]) is None
+
+
+def test_normalize_character_regions_rejects_out_of_bounds() -> None:
+    for bad in (
+        [{"prompt": "girl", "x": 0.6, "y": 0.0, "w": 0.5, "h": 1.0}],
+        [{"prompt": "girl", "x": 0.0, "y": 0.0, "w": 0.0, "h": 1.0}],
+    ):
+        try:
+            draw_module._normalize_character_regions(bad)
+        except Exception as exc:  # noqa: BLE001
+            assert getattr(exc, "status_code", None) == 400
+        else:
+            raise AssertionError("expected HTTPException for invalid region")
+
+
+def test_people_guard_expected_prefers_region_count(monkeypatch) -> None:
+    calls: list[dict] = []
+
+    def fake_generate(*args, **kwargs):
+        calls.append(kwargs)
+        return {"saved_path": "x.png", "seed": 1}
+
+    monkeypatch.setattr(draw_module, "_generate_with_error_retries", fake_generate)
+    monkeypatch.setattr(draw_module, "_maybe_visual_review", lambda *a, **k: None)
+    regions = [
+        {"prompt": "girl A", "x": 0.0, "y": 0.0, "w": 0.5, "h": 1.0},
+        {"prompt": "girl B", "x": 0.5, "y": 0.0, "w": 0.5, "h": 1.0},
+    ]
+    draw_module._generate_with_people_guard(
+        "1girl, exactly one person",
+        "",
+        1080,
+        1920,
+        18,
+        2.5,
+        "chosenIrisesMix_v20Anima.safetensors",
+        [],
+        None,
+        0.8,
+        0.8,
+        None,
+        character_regions=regions,
+    )
+    assert calls[0]["character_regions"] == regions
