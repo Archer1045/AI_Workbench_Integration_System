@@ -1882,6 +1882,8 @@ def pose_people_metadata(
     if count == 1:
         return count, "solo"
     if girls + boys == 0:
+        # 这里刻意留空：预设构建时不知道最终 orientation，人数标签由渲染期的
+        # pose_prompts.pose_people_prompt 按 role_slots / orientation 补齐。
         return count, ""
     parts = []
     if girls:

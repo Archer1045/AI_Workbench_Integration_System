@@ -1089,8 +1089,10 @@ def _expected_count(prompt: str) -> int | None:
     }
     # 显式人数声明（exactly two people / 3 characters / two separate bodies）
     # 优先级高于 1girl、1boy 这类性别标签的汇总，避免双人图被按单侧标签误判。
+    # 数词与人数名词之间允许 0-2 个形容词（two adult anime characters），
+    # 否则这类自然写法解析不出人数，守门会静默跳过。
     explicit = re.search(
-        r"(?:exactly\s+)?(\d+|[a-z]+)\s+(?:separate\s+)?"
+        r"(?:exactly\s+)?(\d+|[a-z]+)\s+(?:[a-z-]+\s+){0,2}"
         r"(?:people|characters|persons|bodies|wom[ae]n|m[ae]n)",
         lowered_text,
     )

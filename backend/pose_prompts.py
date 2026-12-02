@@ -137,7 +137,9 @@ def pose_people_prompt(preset: dict[str, Any]) -> str:
         elif orientation == "男女":
             girls, boys = 1, count - 1
         else:
-            return ""
+            # 无性别信息时给可被 _expected_count 解析的短声明，
+            # 避免提示词里完全没有人数、守门整段跳过。
+            return f"{count} characters"
     parts = []
     if girls:
         parts.append(f"{girls}girls" if girls > 1 else "1girl")

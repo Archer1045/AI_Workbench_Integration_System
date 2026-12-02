@@ -1172,8 +1172,10 @@ def test_compose_presets_rejects_unknown_ids_limits_conflicts_and_r18() -> None:
 def test_compose_presets_rejects_permanent_blocked_text(monkeypatch) -> None:
     import prompt_agent
 
+    # HARD_BLOCKED_KEYWORDS 已于 2026-12-01 注释，改用 ALWAYS_BLOCKED 的词
+    # （is_hard_blocked 仍包含 is_always_blocked）验证「永久禁止」路径仍生效。
     original_tags = prompt_agent.POSE_PRESETS[0]["tags"]
-    monkeypatch.setitem(prompt_agent.POSE_PRESETS[0], "tags", ["bestiality", "animal sex"])
+    monkeypatch.setitem(prompt_agent.POSE_PRESETS[0], "tags", ["loli", "underage"])
     with pytest.raises(preset_composer.ComposeError, match="永久禁止"):
         preset_composer.compose_presets({"pose_id": prompt_agent.POSE_PRESETS[0]["id"]})
     monkeypatch.setitem(prompt_agent.POSE_PRESETS[0], "tags", original_tags)
