@@ -11,6 +11,7 @@ import json
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import quote
 
 import requests
 import websocket
@@ -184,13 +185,28 @@ def _wait_page_ready_by_title(timeout: float = 30.0) -> dict | None:
     return _danbooru_page()
 
 
+def _auth_query() -> str:
+    """拼 API 认证参数；用户名与 key 未同时配置时返回空串，按匿名访问。
+
+    Danbooru 的 API 认证要求 login 与 api_key 成对出现，只给其中一个是 401。
+    """
+    if not (config.DANBOORU_LOGIN and config.DANBOORU_API_KEY):
+        return ""
+    login = quote(config.DANBOORU_LOGIN, safe="")
+    api_key = quote(config.DANBOORU_API_KEY, safe="")
+    return f"&login={login}&api_key={api_key}"
+
+
 def _fetch_json(page: CdpPage, url: str) -> tuple[int, str]:
+    auth = _auth_query()
+    # 带 API key 时不能同时携带登录 cookie，否则 Danbooru 返回 401。
+    credentials = "omit" if auth else "include"
     script = (
-        "async () => {"
-        f"  const response = await fetch({json.dumps(url)}, {{ credentials: 'include' }});"
+        f"fetch({json.dumps(url + auth)}, {{ credentials: '{credentials}' }})"
+        ".then(async (response) => {"
         "  const text = await response.text();"
         "  return { status: response.status, text };"
-        "}"
+        "})"
     )
     result = page.evaluate(script)
     if not isinstance(result, dict):
@@ -265,25 +281,36 @@ def _image_suffix(file_url: str) -> str:
 
 
 def _download_as_base64(page: CdpPage, file_url: str) -> str:
+    # 直接 fetch 会被页面 CSP 与 Cloudflare 拦在跨域这一步，改用图片资源加载；
+    # cdn.donmai.us 支持跨域，设置 crossOrigin 后 canvas 不会被污染。
+    mime = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}.get(
+        _image_suffix(file_url), "image/png"
+    )
     script = (
-        "async () => {"
-        f"  const response = await fetch({json.dumps(file_url)}, {{ credentials: 'include' }});"
-        "  if (!response.ok) return { status: response.status, data: '' };"
-        "  const blob = await response.blob();"
-        "  const dataUrl = await new Promise((resolve) => {"
-        "    const reader = new FileReader();"
-        "    reader.onload = () => resolve(String(reader.result || ''));"
-        "    reader.readAsDataURL(blob);"
-        "  });"
-        "  return { status: response.status, data: dataUrl };"
-        "}"
+        "new Promise((resolve) => {"
+        "  const image = new Image();"
+        "  image.crossOrigin = 'anonymous';"
+        "  image.onload = () => {"
+        "    const canvas = document.createElement('canvas');"
+        "    canvas.width = image.naturalWidth;"
+        "    canvas.height = image.naturalHeight;"
+        "    canvas.getContext('2d').drawImage(image, 0, 0);"
+        "    try {"
+        f"      resolve({{ status: 200, data: canvas.toDataURL({json.dumps(mime)}, 0.95) }});"
+        "    } catch (error) {"
+        "      resolve({ status: 0, data: '', reason: String(error) });"
+        "    }"
+        "  };"
+        "  image.onerror = () => resolve({ status: 0, data: '', reason: '图片加载失败' });"
+        f"  image.src = {json.dumps(file_url)};"
+        "})"
     )
     result = page.evaluate(script)
     if not isinstance(result, dict):
         raise CrawlError("图片取回格式异常")
     status = int(result.get("status") or 0)
     if status != 200:
-        raise CrawlError(f"图片下载失败，状态码 {status}")
+        raise CrawlError(f"图片下载失败：{result.get('reason') or status}")
     data_url = str(result.get("data") or "")
     if "," not in data_url:
         raise CrawlError("图片数据为空")

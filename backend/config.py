@@ -187,6 +187,9 @@ CRAWL_STATE_PATH = Path(
 )
 EDGE_CDP_ENDPOINT = _env("EDGE_CDP_ENDPOINT", "http://127.0.0.1:9222").rstrip("/")
 DANBOORU_ORIGIN = _env("DANBOORU_ORIGIN", "https://danbooru.donmai.us").rstrip("/")
+# Danbooru API 认证；两者都配置后才会带上 login 与 api_key，否则按匿名访问。
+DANBOORU_LOGIN = _env("DANBOORU_LOGIN", "")
+DANBOORU_API_KEY = _env("DANBOORU_API_KEY", "")
 BLENDER_ROOT = Path(_env("BLENDER_ROOT", r"D:\AI\Blender"))
 BLENDER_EXE = Path(_env("BLENDER_EXE", str(BLENDER_ROOT / "blender-5.2.3-windows-x64" / "blender.exe")))
 BLENDER_JOBS_DIR = Path(
