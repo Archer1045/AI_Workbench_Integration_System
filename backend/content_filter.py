@@ -65,13 +65,13 @@ NSFW_KEYWORDS = [
 
 # 无论内容限制开关状态都必须拦截的非虚构动物互动内容
 HARD_BLOCKED_KEYWORDS = [
-    "兽交",
-    "兽类性",
-    "bestiality",
-    "beastiality",
-    "zoophilia",
-    "animal sex",
-    "animal intercourse",
+    # "兽交",
+    # "兽类性",
+    # "bestiality",
+    # "beastiality",
+    # "zoophilia",
+    # "animal sex",
+    # "animal intercourse",
 ]
 
 
