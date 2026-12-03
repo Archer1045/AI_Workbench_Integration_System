@@ -75,7 +75,9 @@ def _danbooru_page() -> dict | None:
 
 def _open_tab(url: str) -> dict:
     try:
-        response = requests.put(f"{config.EDGE_CDP_ENDPOINT}/json/new?{url}", timeout=15)
+        response = requests.put(
+            f"{config.EDGE_CDP_ENDPOINT}/json/new?{quote(url, safe='')}", timeout=15
+        )
         response.raise_for_status()
         target = response.json()
     except (requests.RequestException, ValueError) as exc:
@@ -83,6 +85,17 @@ def _open_tab(url: str) -> dict:
     if not isinstance(target, dict):
         raise CrawlError("Edge 没有返回新标签页信息")
     return target
+
+
+def _close_tab(target: dict) -> None:
+    """关闭采集时临时打开的标签页，避免堆一堆标签。"""
+    target_id = str(target.get("id") or "")
+    if not target_id:
+        return
+    try:
+        requests.get(f"{config.EDGE_CDP_ENDPOINT}/json/close/{target_id}", timeout=10)
+    except requests.RequestException:
+        pass
 
 
 class CdpPage:
@@ -134,6 +147,32 @@ class CdpPage:
             if exception:
                 raise CrawlError(f"页面内执行失败：{exception.get('text') or exception}")
             return (result.get("result") or {}).get("value")
+        raise CrawlError("等待 Edge 回应超时")
+
+    def call(self, method: str, params: dict | None = None) -> dict:
+        """发送任意 CDP 命令并返回 result，用于导航与模拟设置。"""
+        self._next_id += 1
+        message_id = self._next_id
+        message = {"id": message_id, "method": method, "params": params or {}}
+        try:
+            self._socket.send(json.dumps(message))
+        except (OSError, websocket.WebSocketException) as exc:
+            raise CrawlError(f"向 Edge 发送指令失败：{exc}") from exc
+        deadline = time.time() + self._timeout
+        while time.time() < deadline:
+            try:
+                raw = self._socket.recv()
+            except (OSError, websocket.WebSocketException) as exc:
+                raise CrawlError(f"等待 Edge 回应失败：{exc}") from exc
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                continue
+            if data.get("id") != message_id:
+                continue
+            if data.get("error"):
+                raise CrawlError(f"Edge 执行出错：{data['error']}")
+            return data.get("result") or {}
         raise CrawlError("等待 Edge 回应超时")
 
     def close(self) -> None:
@@ -198,20 +237,36 @@ def _auth_query() -> str:
 
 
 def _fetch_json(page: CdpPage, url: str) -> tuple[int, str]:
-    auth = _auth_query()
-    # 带 API key 时不能同时携带登录 cookie，否则 Danbooru 返回 401。
-    credentials = "omit" if auth else "include"
-    script = (
-        f"fetch({json.dumps(url + auth)}, {{ credentials: '{credentials}' }})"
-        ".then(async (response) => {"
-        "  const text = await response.text();"
-        "  return { status: response.status, text };"
-        "})"
-    )
-    result = page.evaluate(script)
-    if not isinstance(result, dict):
-        raise CrawlError("页面取回的数据格式异常")
-    return int(result.get("status") or 0), str(result.get("text") or "")
+    """用临时标签页打开 API 地址，在扩展接管页面前读出 JSON 原文。
+
+    当前 Edge 里页面内 fetch Danbooru 会一直挂起（connect-src 与 Cloudflare 挑战
+    都会卡住 promise），而直接导航到 API 地址能拿到响应，只是装了会重写
+    application/json 页面的扩展，所以要在它注入前抢先读 body.innerText。
+    page 参数保留只为兼容调用方。
+    """
+    target = _open_tab("about:blank")
+    cdp = CdpPage(target["webSocketDebuggerUrl"], timeout=30.0)
+    try:
+        # 页面里装了会重写 application/json 的扩展，先禁掉页面脚本再导航，
+        # 这样浏览器会按原始 JSON 文本渲染，扩展脚本没有机会接管。
+        cdp.call("Emulation.setScriptExecutionDisabled", {"value": True})
+        cdp.call("Page.navigate", {"url": url + _auth_query()})
+        decoder = json.JSONDecoder()
+        for _ in range(40):
+            time.sleep(0.3)
+            text = str(cdp.evaluate("document.body ? document.body.innerText : ''") or "").strip()
+            if not text.startswith(("[", "{")):
+                continue
+            try:
+                # JSON-Handle 之类的扩展会往正文后面追加提示文字，raw_decode 只取第一个完整值。
+                _, end = decoder.raw_decode(text)
+            except ValueError:
+                continue
+            return 200, text[:end]
+    finally:
+        cdp.close()
+        _close_tab(target)
+    raise CrawlError("Danbooru 接口没有返回完整 JSON，可能触发了 Cloudflare 验证")
 
 
 def _post_summary(post: dict) -> dict:
@@ -283,14 +338,17 @@ def _image_suffix(file_url: str) -> str:
 def _download_as_base64(page: CdpPage, file_url: str) -> str:
     # 直接 fetch 会被页面 CSP 与 Cloudflare 拦在跨域这一步，改用图片资源加载；
     # cdn.donmai.us 支持跨域，设置 crossOrigin 后 canvas 不会被污染。
+    # 单张图片可能长时间不回调，加 60 秒超时避免整批卡死；实测单张约 17 秒。
     mime = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}.get(
         _image_suffix(file_url), "image/png"
     )
     script = (
         "new Promise((resolve) => {"
+        "  const timer = setTimeout(() => resolve({ status: 0, data: '', reason: '图片加载超时' }), 60000);"
         "  const image = new Image();"
         "  image.crossOrigin = 'anonymous';"
         "  image.onload = () => {"
+        "    clearTimeout(timer);"
         "    const canvas = document.createElement('canvas');"
         "    canvas.width = image.naturalWidth;"
         "    canvas.height = image.naturalHeight;"
@@ -301,7 +359,7 @@ def _download_as_base64(page: CdpPage, file_url: str) -> str:
         "      resolve({ status: 0, data: '', reason: String(error) });"
         "    }"
         "  };"
-        "  image.onerror = () => resolve({ status: 0, data: '', reason: '图片加载失败' });"
+        "  image.onerror = () => { clearTimeout(timer); resolve({ status: 0, data: '', reason: '图片加载失败' }); };"
         f"  image.src = {json.dumps(file_url)};"
         "})"
     )
