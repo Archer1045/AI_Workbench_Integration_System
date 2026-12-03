@@ -133,6 +133,7 @@ import {
   runDraw,
   saveDrawState,
   setGroupMode,
+  setGroupsEnabled,
   setGroupSharedBlocks,
   stopDraw,
   updateGroupDocument,
@@ -655,6 +656,38 @@ export default function DrawPanel({
   const [expandedGroupIds, setExpandedGroupIds] = useState<string[]>([]);
   const [draggedGroupId, setDraggedGroupId] = useState('');
   const [structuredPreviews, setStructuredPreviews] = useState<Record<string, StructuredPreview>>({});
+  // 共享块列表折叠状态，存本地，刷新后保持
+  const [sharedBlocksCollapsed, setSharedBlocksCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('draw.sharedBlocksCollapsed') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const toggleSharedBlocksCollapsed = () => {
+    setSharedBlocksCollapsed((current) => {
+      const next = !current;
+      try {
+        localStorage.setItem('draw.sharedBlocksCollapsed', next ? '1' : '0');
+      } catch {
+        // 本地存储不可用时忽略，仅影响记忆能力
+      }
+      return next;
+    });
+  };
+  // 批量启停：记录被勾选的提示词组
+  const [selectedGroupIds, setSelectedGroupIds] = useState<string[]>([]);
+  const toggleGroupSelected = (id: string) => {
+    setSelectedGroupIds((current) =>
+      current.includes(id) ? current.filter((item) => item !== id) : [...current, id],
+    );
+  };
+  const applyBatchEnabled = (enabled: boolean) => {
+    if (selectedGroupIds.length === 0) return;
+    setGroupsEnabled(selectedGroupIds, enabled);
+    message.success(`${enabled ? '已启用' : '已暂停'} ${selectedGroupIds.length} 个提示词组`);
+    setSelectedGroupIds([]);
+  };
 
   const totalRequested = groups.reduce(
     (sum, group) =>
@@ -2883,11 +2916,22 @@ export default function DrawPanel({
                 被引用时主体块拼到最前、附加块拼到最后，只对文本组生效
               </span>
             </div>
-            <Button size="small" type="text" icon={<PlusOutlined />} onClick={() => addSharedBlock()}>
-              新建
-            </Button>
+            <Space size={4}>
+              <Button size="small" type="text" icon={<PlusOutlined />} onClick={() => addSharedBlock()}>
+                新建
+              </Button>
+              <Button
+                size="small"
+                type="text"
+                icon={sharedBlocksCollapsed ? <DownOutlined /> : <UpOutlined />}
+                title={sharedBlocksCollapsed ? '展开共享块列表' : '收起共享块列表，节省空间'}
+                onClick={toggleSharedBlocksCollapsed}
+              >
+                {sharedBlocksCollapsed ? '展开' : '收起'}
+              </Button>
+            </Space>
           </div>
-          {sharedBlocks.length === 0 ? (
+          {sharedBlocksCollapsed ? null : sharedBlocks.length === 0 ? (
             <div className="shared-blocks-empty">
               还没有共享块。新建后可被多个提示词组引用，例如「角色 A」放主体、「海边白裙」放附加。
             </div>
@@ -3129,6 +3173,42 @@ export default function DrawPanel({
             );
           })()}
         </Modal>
+        <div className="group-list-toolbar">
+          <span className="group-list-toolbar-label">提示词组</span>
+          <Checkbox
+            checked={selectedGroupIds.length > 0 && selectedGroupIds.length === groups.length}
+            indeterminate={selectedGroupIds.length > 0 && selectedGroupIds.length < groups.length}
+            onChange={(event) =>
+              setSelectedGroupIds(event.target.checked ? groups.map((group) => group.id) : [])
+            }
+          >
+            {selectedGroupIds.length > 0 ? `已选 ${selectedGroupIds.length} 个` : '全选'}
+          </Checkbox>
+          <Space size={4}>
+            <Button
+              size="small"
+              disabled={selectedGroupIds.length === 0}
+              onClick={() => applyBatchEnabled(true)}
+            >
+              启用
+            </Button>
+            <Button
+              size="small"
+              disabled={selectedGroupIds.length === 0}
+              onClick={() => applyBatchEnabled(false)}
+            >
+              暂停
+            </Button>
+            <Button
+              size="small"
+              type="text"
+              disabled={selectedGroupIds.length === 0}
+              onClick={() => setSelectedGroupIds([])}
+            >
+              清空选择
+            </Button>
+          </Space>
+        </div>
         <div className="group-list">
           {groups.map((group, index) => {
             const tagMap = groupTagMaps[group.id] || {};
@@ -3157,6 +3237,12 @@ export default function DrawPanel({
                 }}
               >
                 <div className="group-header">
+                  <Checkbox
+                    className="group-select-box"
+                    checked={selectedGroupIds.includes(group.id)}
+                    onChange={() => toggleGroupSelected(group.id)}
+                    aria-label={`选择第 ${index + 1} 组`}
+                  />
                   <div
                     className="group-summary-main"
                     onClick={() => setActiveGroupId(group.id)}

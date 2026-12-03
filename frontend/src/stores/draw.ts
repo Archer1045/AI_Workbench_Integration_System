@@ -632,6 +632,14 @@ export function updateGroupEnabled(id: string, enabled: boolean): void {
   );
 }
 
+/** 批量设置提示词组的启用状态，一次替换整个数组，避免逐组触发多次更新。 */
+export function setGroupsEnabled(ids: string[], enabled: boolean): void {
+  const targetIds = new Set(ids);
+  drawStore.groups = drawStore.groups.map((group) =>
+    targetIds.has(group.id) ? { ...group, enabled } : group,
+  );
+}
+
 async function validatePrompts(): Promise<boolean> {
   const issues: string[] = [];
   let hardBlocked = false;
