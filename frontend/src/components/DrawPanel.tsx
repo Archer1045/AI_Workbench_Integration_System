@@ -118,13 +118,14 @@ import {
   addGroup,
   addSharedBlock,
   clearDrawResult,
-  composeGroupPrompt,
+  composeGroupPayload,
   createDrawGroup,
   duplicateGroup,
   drawStore,
   groupHasPrompt,
   groupHasSharedBlocks,
   moveGroupTo,
+  isRoleBlock,
   removeGroup,
   removeSharedBlock,
   regenerateCurrent,
@@ -143,6 +144,7 @@ import {
   updateGroupPrompt,
   updateSharedBlock,
   type DrawGroup,
+  type RoleSlot,
   type SharedTagBlock,
 } from '../stores/draw';
 import { getRuntimeConfig } from '../stores/runtimeConfig';
@@ -2248,7 +2250,10 @@ export default function DrawPanel({
     if (group.mode === 'legacy') {
       const legacyCharacter = createPromptCharacter(0, group.body_profile);
       const sharedCount = group.sharedBlockIds?.length ?? 0;
-      const composedPreview = composeGroupPrompt(group, drawStore.sharedBlocks);
+      // 预览走完整装配器：角色块会显示成「人数声明 + 角色分区」。
+      const composition = composeGroupPayload(group, drawStore.sharedBlocks);
+      const composedPreview = composition.prompt;
+      const regionCount = composition.character_regions?.length ?? 0;
       const sharedCountTags = (group.sharedBlockIds || [])
         .flatMap((id) => sharedBlocks.find((block) => block.id === id)?.tags.split(',') || [])
         .map((tag) => tag.trim())
@@ -2280,6 +2285,9 @@ export default function DrawPanel({
                 <div className="group-shared-preview">
                   <span>拼接后：</span>
                   <code>{composedPreview}</code>
+                  {regionCount > 0 ? (
+                    <span className="shared-block-meta">（{regionCount} 个角色分区）</span>
+                  ) : null}
                 </div>
               ) : null}
               {sharedCountTags.length > 0 ? (
@@ -2950,6 +2958,11 @@ export default function DrawPanel({
                     <span className="shared-block-name" title={block.name}>
                       {block.name || '未命名'}
                     </span>
+                    {isRoleBlock(block) ? (
+                      <Tag color="magenta">
+                        {`角色·${block.roleSlot === 'female' ? '女' : block.roleSlot === 'male' ? '男' : '其他'}`}
+                      </Tag>
+                    ) : null}
                     <Tag color={block.position === 'prefix' ? 'geekblue' : 'purple'}>
                       {block.position === 'prefix' ? '主体' : '附加'}
                     </Tag>
@@ -3031,7 +3044,58 @@ export default function DrawPanel({
                   />
                 </div>
                 <div>
-                  <div className="shared-block-field-label">类型</div>
+                  <div className="shared-block-field-label">块类型</div>
+                  <Select
+                    value={block.kind === 'role' ? 'role' : 'tags'}
+                    onChange={(value) => {
+                      if (value === 'role') {
+                        updateSharedBlock(block.id, {
+                          kind: 'role',
+                          roleSlot: block.roleSlot || 'female',
+                        });
+                      } else {
+                        updateSharedBlock(block.id, {
+                          kind: 'tags',
+                          roleSlot: undefined,
+                          outfit: undefined,
+                        });
+                      }
+                    }}
+                    style={{ width: '100%' }}
+                    options={[
+                      { value: 'tags', label: '普通标签：拼进每组提示词' },
+                      { value: 'role', label: '角色：单独分区，避免两个角色的外观串在一起' },
+                    ]}
+                  />
+                </div>
+                {block.kind === 'role' ? (
+                  <>
+                    <div>
+                      <div className="shared-block-field-label">角色性别</div>
+                      <Select
+                        value={block.roleSlot || 'female'}
+                        onChange={(value) => updateSharedBlock(block.id, { roleSlot: value as RoleSlot })}
+                        style={{ width: '100%' }}
+                        options={[
+                          { value: 'female', label: '女（自动声明 1girl）' },
+                          { value: 'male', label: '男（自动声明 1boy）' },
+                          { value: 'other', label: '其他（不写性别标签）' },
+                        ]}
+                      />
+                    </div>
+                    <div>
+                      <div className="shared-block-field-label">服装</div>
+                      <Input
+                        value={block.outfit || ''}
+                        placeholder="例如：white sundress, straw hat"
+                        onChange={(event) => updateSharedBlock(block.id, { outfit: event.target.value })}
+                      />
+                      <div className="shared-block-tagcount">服装只写进这个角色的分区</div>
+                    </div>
+                  </>
+                ) : null}
+                <div>
+                  <div className="shared-block-field-label">拼接位置</div>
                   <Select
                     value={block.position}
                     onChange={(value) =>
@@ -3049,7 +3113,11 @@ export default function DrawPanel({
                   <Input.TextArea
                     rows={5}
                     value={block.tags}
-                    placeholder="逗号分隔的 tag，不要写人数标签（solo / 1girl / 2girls 由各组自己写）"
+                    placeholder={
+                      block.kind === 'role'
+                        ? '身份与外观 tag，不要写 1girl/1boy/人数（装配器会自动加）'
+                        : '逗号分隔的 tag，不要写人数标签（solo / 1girl / 2girls 由各组自己写）'
+                    }
                     onChange={(event) => updateSharedBlock(block.id, { tags: event.target.value })}
                   />
                   <div className="shared-block-tagcount">共 {tags.length} 个标签</div>
