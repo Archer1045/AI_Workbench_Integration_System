@@ -284,6 +284,8 @@ DRAW_DEFAULT_LORA_STRENGTH_CLIP = _env_float("DRAW_DEFAULT_LORA_STRENGTH_CLIP", 
 DRAW_REGION_BASE_STRENGTH = _env_float("DRAW_REGION_BASE_STRENGTH", 0.6)
 # 角色分区的出图模式：area = 硬区域裁切（身份隔离强、互动弱），mask = 软掩码（latent 不裁切，按 mask 加权）。
 DRAW_REGION_MODE = _env("DRAW_REGION_MODE", "area")
+# 角色模式局部重绘强度：太高会改动姿势，太低换不掉发色和服装。
+DRAW_ROLE_DENOISE = _env_float("DRAW_ROLE_DENOISE", 0.7)
 DRAW_GROUP_COUNT_MIN = _env_int("DRAW_GROUP_COUNT_MIN", 1)
 DRAW_MAX_GROUP_COUNT = _env_int("DRAW_MAX_GROUP_COUNT", 20)
 DRAW_MAX_TOTAL_COUNT = _env_int("DRAW_MAX_TOTAL_COUNT", 300)

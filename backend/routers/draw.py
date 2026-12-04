@@ -2358,7 +2358,7 @@ def _run_role_pipeline(
                 "prompt": str(region.get("prompt") or ""),
                 "negative_prompt": negative_prompt,
                 "mask_base64": base64.b64encode(mask_png).decode("ascii"),
-                "denoise": 0.6,
+                "denoise": config.DRAW_ROLE_DENOISE,
                 "count": 1,
                 "steps": settings["steps"],
                 "cfg": settings["cfg"],
