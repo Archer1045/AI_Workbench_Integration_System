@@ -637,18 +637,29 @@ function roleBlockTags(block: SharedTagBlock): string[] {
   ]);
 }
 
-/** v1 只做不重叠的横向布局：双人左右各半，三人三等分；单人不生成分区。 */
+/**
+ * 横向布局：双人左右、三人三等分；单人不生成分区。
+ * 相邻分区各让出一小段宽度做重叠，让交界处两套条件混合，避免画面像两张图硬拼；
+ * 上下留白，避免角色条件贴满整条画面高度、把背景也一起固定死。
+ */
 export function buildCharacterRegions(regionPrompts: string[]): CharacterRegion[] {
   if (regionPrompts.length < 2) return [];
-  const width = 1 / regionPrompts.length;
-  return regionPrompts.map((prompt, index) => ({
-    prompt,
-    x: index * width,
-    y: 0,
-    w: width,
-    h: 1,
-    strength: 1.0,
-  }));
+  const count = regionPrompts.length;
+  const width = 1 / count;
+  // 实测这组比例（双人：各 60% 宽、左 0 / 右 40%）配合 base 0.6 能同时保住身份与互动。
+  const marginY = 0.06;
+  return regionPrompts.map((prompt, index) => {
+    const left = Math.max(0, index * width * 0.8);
+    const right = Math.min(1, (index + 1) * width * 1.2);
+    return {
+      prompt,
+      x: left,
+      y: marginY,
+      w: right - left,
+      h: 1 - marginY * 2,
+      strength: 0.9,
+    };
+  });
 }
 
 /**
@@ -675,8 +686,15 @@ export function composeGroupPayload(
     .filter((block) => block.position === 'suffix')
     .flatMap((block) => splitTagList(block.tags));
   const declaration = roleCountDeclaration(roleBlocks.map((block) => block.roleSlot as RoleSlot));
+  // 分区只能规定「这块画面是谁」，规定不了「两个人怎么互动」；
+  // 联动、相对位置这类跨角色信息必须留在全局段，否则每个分区各画各的，出来就是两张图拼在一起。
+  const interactionCue =
+    roleBlocks.length >= 2
+      ? [`${roleBlocks.length} characters in the same scene`, 'interacting with each other']
+      : [];
   const prompt = dedupeTags([
     ...(declaration ? [declaration] : []),
+    ...interactionCue,
     ...prefixTags,
     ...splitTagList(group.prompt),
     ...suffixTags,
