@@ -50,6 +50,8 @@ export interface CharacterRegion {
 export interface GroupComposition {
   prompt: string;
   character_regions?: CharacterRegion[];
+  /** 有角色块时为 true，后端走「先出底图、再逐个重绘角色」的两段式流程。 */
+  role_mode?: boolean;
 }
 
 export interface SharedTagBlock {
@@ -700,7 +702,7 @@ export function composeGroupPayload(
     ...suffixTags,
   ]).join(', ');
   const regionPrompts = roleBlocks.map((block) => roleBlockTags(block).join(', '));
-  return { prompt, character_regions: buildCharacterRegions(regionPrompts) };
+  return { prompt, character_regions: buildCharacterRegions(regionPrompts), role_mode: true };
 }
 
 export function updateGroupCount(id: string, count: number): void {
@@ -898,6 +900,7 @@ export async function runDraw(): Promise<void> {
             ? null
             : documentForGroupRequest(group, drawStore.negativePrompt),
         character_regions: composition?.character_regions,
+        role_mode: composition?.role_mode,
         count: Math.min(
           Math.max(config.group_count_min, group.count),
           config.max_group_count,
@@ -996,6 +999,7 @@ export async function regenerateCurrent(seed?: number): Promise<void> {
               ? null
               : documentForGroupRequest(group, drawStore.negativePrompt),
           character_regions: composition?.character_regions,
+          role_mode: composition?.role_mode,
           count: 1,
         },
       ],

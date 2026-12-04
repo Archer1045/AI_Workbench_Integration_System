@@ -17,7 +17,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Body, File, HTTPException, Query, UploadFile
 from fastapi.responses import Response, StreamingResponse
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageDraw, ImageFilter, ImageOps, UnidentifiedImageError
 
 import content_filter
 import config
@@ -2274,6 +2274,125 @@ def restore_batch_jobs() -> None:
             database.save_batch_job(job)
 
 
+def _role_pipeline_mask_png(width: int, height: int, region: dict) -> bytes:
+    """把分区坐标转成白内黑外的羽化蒙版，供局部重绘使用。"""
+    image = Image.new("L", (width, height), 0)
+    draw = ImageDraw.Draw(image)
+    x = float(region.get("x") or 0.0)
+    y = float(region.get("y") or 0.0)
+    width_ratio = float(region.get("w") or 1.0)
+    height_ratio = float(region.get("h") or 1.0)
+    draw.rectangle(
+        [
+            max(0, int(x * width)),
+            max(0, int(y * height)),
+            min(width - 1, int((x + width_ratio) * width) - 1),
+            min(height - 1, int((y + height_ratio) * height) - 1),
+        ],
+        fill=255,
+    )
+    image = image.filter(ImageFilter.GaussianBlur(max(8, width // 40)))
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def _run_role_pipeline(
+    prompt: str,
+    negative_prompt: str,
+    prompt_document_json: str,
+    model: str,
+    loras: list[str],
+    settings: dict,
+    regions: list[dict],
+    seed: int | None,
+) -> dict:
+    """角色模式：先出完整底图，再按角色顺序逐个局部重绘脸和头发。
+
+    底图负责构图与互动，局部重绘只改身份，避免分区采样把画面切成几块。
+    """
+    with task_registry.resource_scope(
+        "draw",
+        task_resources.for_kind("draw"),
+        payload={"mode": "role-base"},
+    ):
+        base = _generate_and_record(
+            prompt,
+            negative_prompt,
+            settings["width"],
+            settings["height"],
+            settings["steps"],
+            settings["cfg"],
+            model,
+            loras,
+            seed,
+            None,
+            0,
+            0,
+            settings["lora_strength_model"],
+            settings["lora_strength_clip"],
+            settings["lora_strengths"],
+            prompt_document_json=prompt_document_json,
+        )
+    current_path = Path(base["saved_path"])
+    base_url = f"http://127.0.0.1:{config.BACKEND_PORT}"
+    applied = 0
+    for region in regions:
+        data = current_path.read_bytes()
+        uploaded = requests.post(
+            f"{base_url}/api/draw/inpaint/sources",
+            files={"file": (current_path.name, data, "image/png")},
+            timeout=120,
+        )
+        uploaded.raise_for_status()
+        upload_info = uploaded.json()
+        mask_png = _role_pipeline_mask_png(
+            int(upload_info["working_width"]),
+            int(upload_info["working_height"]),
+            region,
+        )
+        created = requests.post(
+            f"{base_url}/api/draw/inpaint/jobs",
+            json={
+                "source_id": upload_info["source_id"],
+                "prompt": str(region.get("prompt") or ""),
+                "negative_prompt": negative_prompt,
+                "mask_base64": base64.b64encode(mask_png).decode("ascii"),
+                "denoise": 0.6,
+                "count": 1,
+                "steps": settings["steps"],
+                "cfg": settings["cfg"],
+                "seed": seed,
+            },
+            timeout=120,
+        )
+        created.raise_for_status()
+        job_id = created.json()["job_id"]
+        job: dict = {}
+        deadline = time.time() + 900
+        while time.time() < deadline:
+            job = requests.get(
+                f"{base_url}/api/draw/inpaint/jobs/{job_id}", timeout=30
+            ).json()
+            if job.get("status") in {"succeeded", "failed", "cancelled"}:
+                break
+            time.sleep(3)
+        if job.get("status") != "succeeded":
+            break
+        image_url = str((job.get("results") or [{}])[0].get("image_url") or "")
+        if not image_url:
+            break
+        current_path = config.AI_PRODUCT_DIR / image_url.rsplit("/", 1)[-1]
+        applied += 1
+    return {
+        **base,
+        "saved_path": str(current_path),
+        "image_url": f"/api/images/{current_path.name}",
+        "role_pipeline": True,
+        "role_applied": applied,
+    }
+
+
 @router.post("/api/draw")
 def draw(payload: dict = Body(...)):
     """兼容旧接口：单张绘画，同步返回结果。"""
@@ -2286,6 +2405,23 @@ def draw(payload: dict = Body(...)):
     single_loras = _ensure_turbo_lora(payload.get("loras") or [])
     _validate_lora_compatibility(single_loras)
     settings = _parse_draw_settings(payload, model)
+    role_regions = _normalize_character_regions(payload.get("character_regions"))
+    if payload.get("role_mode") and role_regions and len(role_regions) >= 2:
+        raw_seed = payload.get("seed")
+        try:
+            seed_value = int(raw_seed) if raw_seed not in (None, "") else None
+        except (TypeError, ValueError):
+            seed_value = None
+        return _run_role_pipeline(
+            prompt,
+            negative_prompt,
+            prompt_document_json,
+            model,
+            single_loras,
+            settings,
+            role_regions,
+            seed_value,
+        )
     with task_registry.resource_scope(
         "draw",
         task_resources.for_kind("draw"),

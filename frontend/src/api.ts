@@ -1333,6 +1333,8 @@ export interface DrawGroupInput {
   count: number;
   prompt_document?: PromptDocumentV1 | null;
   character_regions?: CharacterRegionInput[];
+  /** 有角色块时为 true，后端走两段式：先出底图，再逐个重绘角色。 */
+  role_mode?: boolean;
 }
 
 export interface CharacterAppearancePreset {
