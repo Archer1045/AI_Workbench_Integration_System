@@ -282,6 +282,8 @@ DRAW_DEFAULT_LORA_STRENGTH_MODEL = _env_float("DRAW_DEFAULT_LORA_STRENGTH_MODEL"
 DRAW_DEFAULT_LORA_STRENGTH_CLIP = _env_float("DRAW_DEFAULT_LORA_STRENGTH_CLIP", 0.8)
 # 角色分区时全图基础条件的强度：越低角色外观越只由各自分区决定，场景保留越依赖提示词本身。
 DRAW_REGION_BASE_STRENGTH = _env_float("DRAW_REGION_BASE_STRENGTH", 0.3)
+# 角色分区的出图模式：area = 硬区域裁切（身份隔离强、互动弱），mask = 软掩码（latent 不裁切，按 mask 加权）。
+DRAW_REGION_MODE = _env("DRAW_REGION_MODE", "area")
 DRAW_GROUP_COUNT_MIN = _env_int("DRAW_GROUP_COUNT_MIN", 1)
 DRAW_MAX_GROUP_COUNT = _env_int("DRAW_MAX_GROUP_COUNT", 20)
 DRAW_MAX_TOTAL_COUNT = _env_int("DRAW_MAX_TOTAL_COUNT", 300)

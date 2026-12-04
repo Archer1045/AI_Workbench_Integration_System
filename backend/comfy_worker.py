@@ -133,6 +133,7 @@ def build_workflow(
     inpaint_denoise: float = 0.72,
     character_regions: list[dict] | None = None,
     region_base_strength: float = REGION_BASE_STRENGTH,
+    region_mode: str = config.DRAW_REGION_MODE,
 ) -> tuple[dict, int]:
     generation_specs.require_workflow_supported(model_name)
     graph: dict = {}
@@ -218,7 +219,94 @@ def build_workflow(
     # Anima 的 latent 是三维空间（T, H, W），必须用 Video 版节点，二维版会在
     # resolve_areas_and_cond_masks_multidim 里因 area 元素不足抛 IndexError。
     positive_ref: list = [pos_id, 0]
-    if character_regions:
+    if character_regions and region_mode == "mask":
+        # 软 mask 模式：全图条件不裁区域，只压低强度；角色条件看完整画面，再按 mask 加权。
+        # 相比硬 Area，latent 不被切开，两侧角色仍能看到整幅构图，互动更容易成立。
+        base_strength_id = str(node_id)
+        node_id += 1
+        graph[base_strength_id] = {
+            "class_type": "ConditioningSetAreaStrength",
+            "inputs": {"conditioning": [pos_id, 0], "strength": float(region_base_strength)},
+        }
+        positive_ref = [base_strength_id, 0]
+        lat_w = max(8, int(width) // 8)
+        lat_h = max(8, int(height) // 8)
+        feather = max(4, int(round(lat_w * 0.08)))
+        for region in character_regions:
+            text = str(region.get("prompt") or "").strip()
+            if not text:
+                continue
+            enc_id = str(node_id)
+            node_id += 1
+            graph[enc_id] = {
+                "class_type": "CLIPTextEncode",
+                "inputs": {"clip": ["2", 0], "text": text},
+            }
+            black_id = str(node_id)
+            node_id += 1
+            graph[black_id] = {
+                "class_type": "SolidMask",
+                "inputs": {"value": 0.0, "width": lat_w, "height": lat_h},
+            }
+            rect_w = max(1, int(round(lat_w * float(region.get("w", 0.5)))))
+            rect_h = max(1, int(round(lat_h * float(region.get("h", 1.0)))))
+            white_id = str(node_id)
+            node_id += 1
+            graph[white_id] = {
+                "class_type": "SolidMask",
+                "inputs": {"value": 1.0, "width": rect_w, "height": rect_h},
+            }
+            placed_id = str(node_id)
+            node_id += 1
+            graph[placed_id] = {
+                "class_type": "MaskComposite",
+                "inputs": {
+                    "destination": [black_id, 0],
+                    "source": [white_id, 0],
+                    "x": int(round(lat_w * float(region.get("x", 0.0)))),
+                    "y": int(round(lat_h * float(region.get("y", 0.0)))),
+                    "operation": "add",
+                },
+            }
+            # 只羽化朝向画面中线的那一侧，画面外侧的边保持硬边。
+            region_center = float(region.get("x", 0.0)) + float(region.get("w", 0.5)) / 2
+            feather_id = str(node_id)
+            node_id += 1
+            graph[feather_id] = {
+                "class_type": "FeatherMask",
+                "inputs": {
+                    "mask": [placed_id, 0],
+                    "left": 0 if region_center >= 0.5 else feather,
+                    "top": 0,
+                    "right": feather if region_center < 0.5 else 0,
+                    "bottom": 0,
+                },
+            }
+            setmask_id = str(node_id)
+            node_id += 1
+            graph[setmask_id] = {
+                "class_type": "ConditioningSetMask",
+                "inputs": {
+                    "conditioning": [enc_id, 0],
+                    "mask": [feather_id, 0],
+                    "strength": float(region.get("strength", 1.0)),
+                    "set_cond_area": "default",
+                },
+            }
+            comb_id = str(node_id)
+            node_id += 1
+            graph[comb_id] = {
+                "class_type": "ConditioningCombine",
+                "inputs": {
+                    "conditioning_1": positive_ref,
+                    "conditioning_2": [setmask_id, 0],
+                },
+            }
+            positive_ref = [comb_id, 0]
+    elif character_regions:
+        # 角色分区：每个角色吃自己的文本条件，全图条件只保留低权重的构图与场景。
+        # Anima 的 latent 是三维空间（T, H, W），必须用 Video 版节点，二维版会在
+        # resolve_areas_and_cond_masks_multidim 里因 area 元素不足抛 IndexError。
         base_area_id = str(node_id)
         node_id += 1
         graph[base_area_id] = {
@@ -824,6 +912,7 @@ def generate(
     inpaint_denoise: float = 0.72,
     character_regions: list[dict] | None = None,
     region_base_strength: float = REGION_BASE_STRENGTH,
+    region_mode: str = config.DRAW_REGION_MODE,
 ) -> dict:
     if timeout is None:
         timeout = config.COMFY_GENERATE_TIMEOUT
@@ -845,6 +934,7 @@ def generate(
         inpaint_denoise=inpaint_denoise,
         character_regions=character_regions,
         region_base_strength=region_base_strength,
+        region_mode=region_mode,
     )
     client_id = uuid.uuid4().hex
     start = time.time()
