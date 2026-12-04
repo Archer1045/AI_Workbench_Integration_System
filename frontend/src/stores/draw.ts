@@ -861,6 +861,50 @@ async function findActiveDrawBatch(): Promise<string> {
   }
 }
 
+// 角色模式：逐组逐张调单图接口，后端先出完整底图，再按角色逐个局部重绘。
+async function runRoleGroups(groups: DrawGroupInput[]): Promise<void> {
+  const total = groups.reduce((sum, group) => sum + group.count, 0);
+  drawStore.generating = true;
+  drawStore.status = '角色模式：先出底图，再逐个角色重绘...';
+  drawStore.results = [];
+  drawStore.batchId = '';
+  drawStore.done = 0;
+  drawStore.total = total;
+  clearDrawLast();
+  let done = 0;
+  try {
+    for (const group of groups) {
+      for (let index = 0; index < group.count; index += 1) {
+        drawStore.status = `角色模式：第 ${done + 1}/${total} 张，底图生成中...`;
+        const { data } = await api.post<DrawResult>('/draw', {
+          model: drawStore.model,
+          negative_prompt: drawStore.negativePrompt,
+          width: drawStore.width,
+          height: drawStore.height,
+          steps: drawStore.steps,
+          cfg: drawStore.cfg,
+          loras: drawStore.loras,
+          lora_strength_model: drawStore.loraStrengthModel,
+          lora_strength_clip: drawStore.loraStrengthClip,
+          lora_strengths: drawStore.loraStrengths,
+          prompt: group.prompt,
+          prompt_document: group.prompt_document,
+          character_regions: group.character_regions,
+          role_mode: group.role_mode,
+        });
+        done += 1;
+        drawStore.done = done;
+        drawStore.results = [data, ...drawStore.results];
+        drawStore.status = `角色模式 ${done}/${total} 完成`;
+      }
+    }
+  } catch (e) {
+    drawStore.status = `生成失败：${(e as Error).message}`;
+  } finally {
+    drawStore.generating = false;
+  }
+}
+
 // 提交批量绘画任务并轮询进度
 export async function runDraw(): Promise<void> {
   if (drawStore.generating) return;
@@ -909,6 +953,10 @@ export async function runDraw(): Promise<void> {
     });
   if (groups.length === 0) {
     drawStore.status = '请至少填写一组提示词';
+    return;
+  }
+  if (groups.some((group) => group.role_mode)) {
+    await runRoleGroups(groups);
     return;
   }
   drawStore.generating = true;
@@ -968,6 +1016,18 @@ export async function regenerateCurrent(seed?: number): Promise<void> {
   }
   if (!(await validatePrompts())) return;
   const composition = group.mode === 'legacy' ? composeGroupPayload(group, drawStore.sharedBlocks) : null;
+  if (composition?.role_mode) {
+    await runRoleGroups([
+      {
+        prompt: composition.prompt,
+        prompt_document: null,
+        character_regions: composition.character_regions,
+        role_mode: true,
+        count: 1,
+      },
+    ]);
+    return;
+  }
   drawStore.generating = true;
   drawStore.status = seed ? '正在以相同 seed 重新生成...' : '正在重新生成...';
   drawStore.results = [];
