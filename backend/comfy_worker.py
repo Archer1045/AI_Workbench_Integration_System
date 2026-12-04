@@ -27,7 +27,7 @@ VAE_NAME = config.VAE_NAME
 WLR_RE = re.compile(r"<wlr:([^:>]+)(?::([0-9.]+))?(?::([0-9.]+))?(?::([0-9.]+))?>")
 
 # 角色分区模式下，全图条件的权重：只用来稳住整体构图、场景与画风。
-REGION_BASE_STRENGTH = 0.3
+REGION_BASE_STRENGTH = config.DRAW_REGION_BASE_STRENGTH
 
 
 class GenerationCancelled(RuntimeError):
@@ -132,6 +132,7 @@ def build_workflow(
     mask_image: str | None = None,
     inpaint_denoise: float = 0.72,
     character_regions: list[dict] | None = None,
+    region_base_strength: float = REGION_BASE_STRENGTH,
 ) -> tuple[dict, int]:
     generation_specs.require_workflow_supported(model_name)
     graph: dict = {}
@@ -230,7 +231,7 @@ def build_workflow(
                 "x": 0.0,
                 "y": 0.0,
                 "z": 0.0,
-                "strength": REGION_BASE_STRENGTH,
+                "strength": float(region_base_strength),
             },
         }
         positive_ref = [base_area_id, 0]
@@ -822,6 +823,7 @@ def generate(
     mask_image: str | None = None,
     inpaint_denoise: float = 0.72,
     character_regions: list[dict] | None = None,
+    region_base_strength: float = REGION_BASE_STRENGTH,
 ) -> dict:
     if timeout is None:
         timeout = config.COMFY_GENERATE_TIMEOUT
@@ -842,6 +844,7 @@ def generate(
         mask_image=mask_image,
         inpaint_denoise=inpaint_denoise,
         character_regions=character_regions,
+        region_base_strength=region_base_strength,
     )
     client_id = uuid.uuid4().hex
     start = time.time()

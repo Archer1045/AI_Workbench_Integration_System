@@ -308,7 +308,7 @@ _TABLES = {
 }
 
 # SQLite 版本化迁移：新库与旧库都从 user_version=0 开始依次执行。
-SCHEMA_VERSION = 38
+SCHEMA_VERSION = 39
 
 
 def get_connection() -> sqlite3.Connection:
@@ -1332,6 +1332,19 @@ def _migration_037_draw_review(conn: sqlite3.Connection) -> None:
         )
 
 
+def _migration_039_character_regions(conn: sqlite3.Connection) -> None:
+    """记录角色分区与全图基础强度，保证分区出图可复现。"""
+    if "character_regions_json" not in _table_columns(conn, "draw_records"):
+        conn.execute(
+            "ALTER TABLE draw_records "
+            "ADD COLUMN character_regions_json TEXT NOT NULL DEFAULT '[]'"
+        )
+    if "region_base_strength" not in _table_columns(conn, "draw_records"):
+        conn.execute(
+            "ALTER TABLE draw_records ADD COLUMN region_base_strength REAL"
+        )
+
+
 def _migration_038_blender_character_assets(conn: sqlite3.Connection) -> None:
     """3D 角色与资产库：角色注册与可追溯的 VRM/PMX 资产版本。"""
     conn.execute(
@@ -1410,6 +1423,7 @@ _MIGRATIONS = (
     _migration_036_character_identity_tags,
     _migration_037_draw_review,
     _migration_038_blender_character_assets,
+    _migration_039_character_regions,
 )
 
 
@@ -1522,6 +1536,8 @@ def insert_draw_start(
     masked_prompt: str | None = None,
     inpaint_denoise: float | None = None,
     edit_params_json: str = "{}",
+    character_regions_json: str = "[]",
+    region_base_strength: float | None = None,
 ) -> int:
     with get_connection() as conn:
         cursor = conn.execute(
@@ -1531,8 +1547,9 @@ def insert_draw_start(
                 prompt_document_json, width, height, steps, cfg, loras_json, model,
                 lora_anima_turbo, lora_high_contrast, status,
                 edit_mode, source_record_id, source_image_path, mask_image_path,
-                masked_prompt, inpaint_denoise, edit_params_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                masked_prompt, inpaint_denoise, edit_params_json,
+                character_regions_json, region_base_strength
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 now_iso(),
@@ -1559,6 +1576,8 @@ def insert_draw_start(
                 masked_prompt,
                 inpaint_denoise,
                 edit_params_json or "{}",
+                character_regions_json or "[]",
+                region_base_strength,
             ),
         )
         return int(cursor.lastrowid)

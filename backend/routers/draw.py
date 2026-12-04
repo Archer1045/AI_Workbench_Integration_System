@@ -194,6 +194,7 @@ def _generate_with_error_retries(
     lora_strength_clip: float,
     lora_strengths: dict | None,
     character_regions: list[dict] | None = None,
+    region_base_strength: float | None = None,
 ) -> dict:
     """生成单张候选图，只对生成异常做有限重试。"""
     last_error: Exception | None = None
@@ -213,6 +214,11 @@ def _generate_with_error_retries(
                 lora_strength_clip=lora_strength_clip,
                 lora_strengths=lora_strengths,
                 character_regions=character_regions,
+                region_base_strength=(
+                    region_base_strength
+                    if region_base_strength is not None
+                    else config.DRAW_REGION_BASE_STRENGTH
+                ),
             )
         except Exception as exc:  # noqa: BLE001
             last_error = exc
@@ -515,6 +521,7 @@ def _generate_with_people_guard(
     lora_strength_clip: float,
     lora_strengths: dict | None,
     character_regions: list[dict] | None = None,
+    region_base_strength: float | None = None,
 ) -> tuple[dict, dict | None, dict | None]:
     """生成图片，并在多人提示词人数不符时换 seed 和增强提示重试。"""
     # 分区模式下每个分区就是一个角色，期望人数直接取有效分区数。
@@ -536,6 +543,7 @@ def _generate_with_people_guard(
         lora_strength_clip,
         lora_strengths,
         character_regions=character_regions,
+        region_base_strength=region_base_strength,
     )
     review = _maybe_visual_review(result.get("saved_path"), prompt)
     if expected is None or expected < 1:
@@ -588,6 +596,7 @@ def _generate_with_people_guard(
                     lora_strength_clip,
                     lora_strengths,
                     character_regions=character_regions,
+                    region_base_strength=region_base_strength,
                 )
             except Exception as exc:  # noqa: BLE001
                 guard.setdefault("candidate_errors", []).append(
@@ -714,6 +723,7 @@ def _generate_and_record(
     lora_strengths: dict | None = None,
     prompt_document_json: str = "{}",
     character_regions: list[dict] | None = None,
+    region_base_strength: float | None = None,
 ) -> dict:
     """生成一张满足人数守门的图，并写入一条数据库记录。"""
     prompt, negative_prompt = _prepare_prompts(prompt, negative_prompt)
@@ -733,6 +743,8 @@ def _generate_and_record(
         lora_anima_turbo=any("anima-turbo" in str(name) for name in loras),
         lora_high_contrast=any("high-contrast" in str(name) for name in loras),
         prompt_document_json=prompt_document_json,
+        character_regions_json=json.dumps(character_regions or [], ensure_ascii=False),
+        region_base_strength=region_base_strength,
     )
     started = time.time()
     try:
@@ -750,6 +762,7 @@ def _generate_and_record(
             lora_strength_clip,
             lora_strengths,
             character_regions=character_regions,
+            region_base_strength=region_base_strength,
         )
         duration = round(time.time() - started, 2)
         database.finish_draw(
@@ -822,6 +835,7 @@ def _run_batch(job_id: str, groups: list[dict], generation_config: dict) -> None
                     generation_config.get("lora_strengths"),
                     prompt_document_json=group.get("prompt_document_json", "{}"),
                     character_regions=group.get("character_regions"),
+                    region_base_strength=generation_config.get("region_base_strength"),
                 )
                 results.append(result)
                 done += 1
@@ -1005,6 +1019,15 @@ def _parse_draw_settings(payload: dict, model: str) -> dict:
             config.DRAW_LORA_STRENGTH_MAX,
         ),
         "lora_strengths": _parse_lora_strengths(payload.get("lora_strengths")),
+        # 角色分区时全图条件的强度，只在带 character_regions 时生效。
+        "region_base_strength": _parse_float_param(
+            payload,
+            "region_base_strength",
+            config.DRAW_REGION_BASE_STRENGTH,
+            "分区基础强度",
+            0.0,
+            1.0,
+        ),
     }
 
 
@@ -2265,6 +2288,7 @@ def draw(payload: dict = Body(...)):
             settings["lora_strength_clip"],
             settings["lora_strengths"],
             prompt_document_json=prompt_document_json,
+            region_base_strength=settings["region_base_strength"],
         )
     return result
 
