@@ -30,11 +30,36 @@ import {
 
 export type SharedBlockPosition = 'prefix' | 'suffix';
 
+/** 共享块类型：tags 是普通标签块，role 是角色块（写入后参与分区）。 */
+export type SharedBlockKind = 'tags' | 'role';
+
+/** 角色槽位：female / male / other；other 不写单人性别标签。 */
+export type RoleSlot = 'female' | 'male' | 'other';
+
+/** 角色分区：后端 _normalize_character_regions 要求坐标归一化到 0-1。 */
+export interface CharacterRegion {
+  prompt: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  strength: number;
+}
+
+/** 一组的装配结果：全局 prompt 与可选的角色分区。 */
+export interface GroupComposition {
+  prompt: string;
+  character_regions?: CharacterRegion[];
+}
+
 export interface SharedTagBlock {
   id: string;
   name: string;
   tags: string;
   position: SharedBlockPosition;
+  kind?: SharedBlockKind;
+  roleSlot?: RoleSlot;
+  outfit?: string;
 }
 
 export interface DrawGroup {
@@ -566,6 +591,100 @@ export function composeGroupPrompt(group: DrawGroup, blocks: SharedTagBlock[]): 
   return dedupeTags(merged).join(', ');
 }
 
+/** 角色块：老数据没有 kind，按普通标签块处理，保证行为不变。 */
+export function isRoleBlock(block: SharedTagBlock): boolean {
+  return (
+    block.kind === 'role' &&
+    (block.roleSlot === 'female' || block.roleSlot === 'male' || block.roleSlot === 'other')
+  );
+}
+
+const ROLE_SLOT_ANCHOR: Record<RoleSlot, string> = {
+  female: '1girl',
+  male: '1boy',
+  other: '',
+};
+
+/**
+ * 汇总角色槽位生成全局人数声明，只生成一次。
+ * 两个 female 必须写 2girls 而不是两份 1girl：后端 _expected_count 对性别标签取集合归一，
+ * 两份 1girl 仍算 1 人。other 用裸数量短语，避免 1other 这种后端识别不了的标签。
+ */
+export function roleCountDeclaration(slots: RoleSlot[]): string {
+  const total = slots.length;
+  if (total === 0) return '';
+  if (slots.includes('other')) {
+    const words: Record<number, string> = { 2: 'two', 3: 'three', 4: 'four' };
+    return `${words[total] || total} characters`;
+  }
+  const female = slots.filter((slot) => slot === 'female').length;
+  const male = slots.filter((slot) => slot === 'male').length;
+  const parts: string[] = [];
+  if (female >= 2) parts.push(`${female}girls`);
+  else if (female === 1) parts.push('1girl');
+  if (male >= 2) parts.push(`${male}boys`);
+  else if (male === 1) parts.push('1boy');
+  return parts.join(', ');
+}
+
+/** 角色段：性别锚点 + 身份/外观标签 + 服装，段内去重。 */
+function roleBlockTags(block: SharedTagBlock): string[] {
+  const anchor = block.roleSlot ? ROLE_SLOT_ANCHOR[block.roleSlot] : '';
+  return dedupeTags([
+    ...(anchor ? [anchor] : []),
+    ...splitTagList(block.tags),
+    ...splitTagList(block.outfit || ''),
+  ]);
+}
+
+/** v1 只做不重叠的横向布局：双人左右各半，三人三等分；单人不生成分区。 */
+export function buildCharacterRegions(regionPrompts: string[]): CharacterRegion[] {
+  if (regionPrompts.length < 2) return [];
+  const width = 1 / regionPrompts.length;
+  return regionPrompts.map((prompt, index) => ({
+    prompt,
+    x: index * width,
+    y: 0,
+    w: width,
+    h: 1,
+    strength: 1.0,
+  }));
+}
+
+/**
+ * 装配一组提示词。
+ * 没有角色块时与旧行为逐字一致；有角色块时拆成两个产物：
+ * 全局段只放人数声明、场景与普通标签，角色外观只进各自分区，避免全图文本把两套外观混在一起。
+ */
+export function composeGroupPayload(
+  group: DrawGroup,
+  blocks: SharedTagBlock[],
+): GroupComposition {
+  const referenced = (group.sharedBlockIds || [])
+    .map((id) => blocks.find((block) => block.id === id))
+    .filter((block): block is SharedTagBlock => !!block);
+  const roleBlocks = referenced.filter(isRoleBlock);
+  if (!roleBlocks.length) {
+    return { prompt: composeGroupPrompt(group, blocks) };
+  }
+  const plainBlocks = referenced.filter((block) => !isRoleBlock(block));
+  const prefixTags = plainBlocks
+    .filter((block) => block.position === 'prefix')
+    .flatMap((block) => splitTagList(block.tags));
+  const suffixTags = plainBlocks
+    .filter((block) => block.position === 'suffix')
+    .flatMap((block) => splitTagList(block.tags));
+  const declaration = roleCountDeclaration(roleBlocks.map((block) => block.roleSlot as RoleSlot));
+  const prompt = dedupeTags([
+    ...(declaration ? [declaration] : []),
+    ...prefixTags,
+    ...splitTagList(group.prompt),
+    ...suffixTags,
+  ]).join(', ');
+  const regionPrompts = roleBlocks.map((block) => roleBlockTags(block).join(', '));
+  return { prompt, character_regions: buildCharacterRegions(regionPrompts) };
+}
+
 export function updateGroupCount(id: string, count: number): void {
   const config = drawConfig();
   const clamped = Math.min(
@@ -598,6 +717,7 @@ export function addSharedBlock(): SharedTagBlock {
     name: `共享块 ${drawStore.sharedBlocks.length + 1}`,
     tags: '',
     position: 'prefix',
+    kind: 'tags',
   };
   drawStore.sharedBlocks = [...drawStore.sharedBlocks, block];
   return block;
@@ -645,7 +765,9 @@ async function validatePrompts(): Promise<boolean> {
   let hardBlocked = false;
   for (const group of drawStore.groups) {
     if (group.enabled === false) continue;
-    if (!groupHasPrompt(group)) continue;
+    // legacy 组的真实提示词要过装配器，只引用角色块、组内提示词为空时也算有内容。
+    const composition = group.mode === 'legacy' ? composeGroupPayload(group, drawStore.sharedBlocks) : null;
+    if (group.mode === 'legacy' ? !composition?.prompt : !groupHasPrompt(group)) continue;
     try {
       const document = documentForGroupRequest(group, drawStore.negativePrompt);
       if (document) {
@@ -662,7 +784,7 @@ async function validatePrompts(): Promise<boolean> {
         }
         continue;
       }
-      const prompt = group.prompt.trim();
+      const prompt = composition?.prompt || group.prompt.trim();
       const { data } = await api.post<PromptValidation>('/prompt/validate', {
         prompt,
         negative_prompt: drawStore.negativePrompt,
@@ -747,17 +869,23 @@ export async function runDraw(): Promise<void> {
       if (group.mode === 'structured') return groupHasPrompt(group);
       return groupHasPrompt(group) || groupHasSharedBlocks(group);
     })
-    .map((group) => ({
-      prompt:
-        group.mode === 'legacy'
-          ? composeGroupPrompt(group, drawStore.sharedBlocks)
-          : group.prompt.trim(),
-      prompt_document: documentForGroupRequest(group, drawStore.negativePrompt),
-      count: Math.min(
-        Math.max(config.group_count_min, group.count),
-        config.max_group_count,
-      ),
-    }));
+    .map((group) => {
+      // 角色块在装配器里拆成「全局人数声明+场景」与「角色分区」，其余情况与旧行为一致。
+      const composition = group.mode === 'legacy' ? composeGroupPayload(group, drawStore.sharedBlocks) : null;
+      return {
+        prompt: composition ? composition.prompt : group.prompt.trim(),
+        // 有角色分区时不能同时提交结构化文档：后端会用文档重新拼 prompt，分区信息对不上。
+        prompt_document:
+          composition?.character_regions?.length
+            ? null
+            : documentForGroupRequest(group, drawStore.negativePrompt),
+        character_regions: composition?.character_regions,
+        count: Math.min(
+          Math.max(config.group_count_min, group.count),
+          config.max_group_count,
+        ),
+      };
+    });
   if (groups.length === 0) {
     drawStore.status = '请至少填写一组提示词';
     return;
@@ -799,7 +927,10 @@ export async function runDraw(): Promise<void> {
 
 // 用相同或随机 seed 重新生成当前第一组提示词
 export async function regenerateCurrent(seed?: number): Promise<void> {
-  const group = drawStore.groups.find(groupHasPrompt);
+  // 只引用角色块、组内提示词为空的 legacy 组也要能重绘。
+  const group = drawStore.groups.find(
+    (item) => groupHasPrompt(item) || (item.mode === 'legacy' && groupHasSharedBlocks(item)),
+  );
   if (!group) {
     drawStore.status = '请至少填写一组提示词';
     return;
@@ -815,6 +946,7 @@ export async function regenerateCurrent(seed?: number): Promise<void> {
     return;
   }
   if (!(await validatePrompts())) return;
+  const composition = group.mode === 'legacy' ? composeGroupPayload(group, drawStore.sharedBlocks) : null;
   drawStore.generating = true;
   drawStore.status = seed ? '正在以相同 seed 重新生成...' : '正在重新生成...';
   drawStore.results = [];
@@ -839,8 +971,13 @@ export async function regenerateCurrent(seed?: number): Promise<void> {
       seed: seed ?? undefined,
       groups: [
         {
-          prompt: group.prompt.trim(),
-          prompt_document: documentForGroupRequest(group, drawStore.negativePrompt),
+          // 重绘必须走与首次生成相同的装配器，否则共享块和角色分区会被丢掉。
+          prompt: composition ? composition.prompt : group.prompt.trim(),
+          prompt_document:
+            composition?.character_regions?.length
+              ? null
+              : documentForGroupRequest(group, drawStore.negativePrompt),
+          character_regions: composition?.character_regions,
           count: 1,
         },
       ],

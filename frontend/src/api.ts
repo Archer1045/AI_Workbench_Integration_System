@@ -1319,10 +1319,20 @@ export interface PromptDocumentResolveResult {
   template_version: string;
 }
 
+export interface CharacterRegionInput {
+  prompt: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  strength: number;
+}
+
 export interface DrawGroupInput {
   prompt: string;
   count: number;
   prompt_document?: PromptDocumentV1 | null;
+  character_regions?: CharacterRegionInput[];
 }
 
 export interface CharacterAppearancePreset {
