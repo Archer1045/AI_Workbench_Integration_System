@@ -217,20 +217,44 @@ def get(kind: str, job_id: str) -> dict | None:
 
 
 def running_tasks() -> list[dict]:
-    """返回当前所有运行中任务（注册表优先，数据库兜底）。"""
+    """返回当前所有运行中任务：以内存注册表为准，数据库兜底补齐。"""
     result: list[dict] = []
+    seen: set[str] = set()
     with _LOCK:
         for kind, jobs in _REGISTRY.items():
             for job in jobs.values():
-                if job.get("status") == "running":
-                    result.append(
-                        {
-                            "type": kind,
-                            "label": kind,
-                            "job_id": job["job_id"],
-                            "resources": list(job.get("resources") or []),
-                        }
-                    )
+                if job.get("status") != "running":
+                    continue
+                job_id = str(job.get("job_id") or "")
+                if not job_id or job_id in seen:
+                    continue
+                seen.add(job_id)
+                result.append(
+                    {
+                        "type": kind,
+                        "label": kind,
+                        "job_id": job_id,
+                        "resources": list(job.get("resources") or []),
+                    }
+                )
+    try:
+        for row in database.list_background_jobs(status="running"):
+            job_id = str(row.get("job_id") or "")
+            if not job_id or job_id in seen:
+                continue
+            seen.add(job_id)
+            kind = str(row.get("kind") or "task")
+            result.append(
+                {
+                    "type": kind,
+                    "label": kind,
+                    "job_id": job_id,
+                    "resources": [],
+                }
+            )
+    except Exception:
+        # 数据库兜底查询失败时不影响内存注册表结果
+        pass
     return result
 
 

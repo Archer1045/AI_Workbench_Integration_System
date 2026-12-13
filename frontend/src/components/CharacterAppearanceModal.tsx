@@ -24,7 +24,7 @@ import {
   Tag,
   Tooltip,
 } from 'antd';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   api,
   type AppliedOutfitSet,
@@ -114,12 +114,14 @@ export default function CharacterAppearanceModal({
   onApply,
   onManageThumbnail,
   title = '角色外观查询',
+  embedded = false,
 }: {
   open: boolean;
   onClose: () => void;
   onApply: (apply: { scope: 'current' | 'all'; result: CharacterAppearanceResult }) => void;
   onManageThumbnail?: (selection: PresetAssetSelection) => void;
   title?: string;
+  embedded?: boolean;
 }) {
   const [activeTab, setActiveTab] = useState('presets');
   const [scope, setScope] = useState<'current' | 'all'>('current');
@@ -167,6 +169,8 @@ export default function CharacterAppearanceModal({
   const [expressionText, setExpressionText] = useState('');
   const [noteText, setNoteText] = useState('');
   const [clothingPresetOpen, setClothingPresetOpen] = useState(false);
+  const [visibleCount, setVisibleCount] = useState(40);
+  const scrollRef = useRef<HTMLDivElement>(null);
 
   const loadPresets = () => {
     setPresetLoading(true);
@@ -190,33 +194,46 @@ export default function CharacterAppearanceModal({
         setCategories(data.categories || []);
         setSources(data.sources || []);
         setWorks(data.works || []);
+        setVisibleCount(40);
       })
       .catch(() => setPresets([]))
       .finally(() => setPresetLoading(false));
   };
 
   useEffect(() => {
-    if (!open) return;
+    if (!(open || embedded)) return;
     loadPresets();
-  }, [open, keyword, workFilter, categoryFilter, sourceFilter, enabledFilter]);
+  }, [open, embedded, keyword, workFilter, categoryFilter, sourceFilter, enabledFilter]);
 
   useEffect(() => {
-    if (!open) return;
+    const el = scrollRef.current;
+    if (!el || !embedded) return;
+    const onScroll = () => {
+      if (el.scrollTop + el.clientHeight >= el.scrollHeight - 240) {
+        setVisibleCount((count) => Math.min(count + 40, presets.length));
+      }
+    };
+    el.addEventListener('scroll', onScroll);
+    return () => el.removeEventListener('scroll', onScroll);
+  }, [embedded, presets.length]);
+
+  useEffect(() => {
+    if (!(open || embedded)) return;
     setActiveTab('presets');
     setDraft(null);
     setAppearanceText('');
     setClothingText('');
     setExpressionText('');
     setNoteText('');
-  }, [open]);
+  }, [open, embedded]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!(open || embedded)) return;
     api
       .get<OutfitSetCatalog>('/prompt-agent/outfit-presets')
       .then((response) => setOutfitSets(response.data.items || []))
       .catch(() => setOutfitSets([]));
-  }, [open]);
+  }, [open, embedded]);
 
   useEffect(() => {
     if (!editorOpen || !presetOutfitSetId) {
@@ -578,7 +595,7 @@ export default function CharacterAppearanceModal({
       {presets.length === 0 && !presetLoading ? (
         <div className="train-status-text">没有符合条件的外观预设。</div>
       ) : null}
-      {presets.map((item) => {
+      {presets.slice(0, visibleCount).map((item) => {
         const hasThumbnail = Boolean(item.has_thumbnail && item.thumbnail_url);
         return (
           <div
@@ -825,18 +842,26 @@ export default function CharacterAppearanceModal({
     </div>
   );
 
+  const panel = (
+    <Tabs
+      activeKey={activeTab}
+      onChange={setActiveTab}
+      items={[
+        { key: 'presets', label: '外观预设库', children: presetLibrary },
+        { key: 'legacy', label: '查询与人工修正', children: legacyQuery },
+      ]}
+    />
+  );
+
   return (
     <>
-      <Modal title={title} open={open} onCancel={onClose} footer={null} width={900}>
-        <Tabs
-          activeKey={activeTab}
-          onChange={setActiveTab}
-          items={[
-            { key: 'presets', label: '外观预设库', children: presetLibrary },
-            { key: 'legacy', label: '查询与人工修正', children: legacyQuery },
-          ]}
-        />
-      </Modal>
+      {embedded ? (
+        <div className="character-appearance-embedded" ref={scrollRef}>{panel}</div>
+      ) : (
+        <Modal title={title} open={open} onCancel={onClose} footer={null} width={900}>
+          {panel}
+        </Modal>
+      )}
       <Modal
         title={editingPreset ? '编辑外观预设' : '新增外观预设'}
         open={editorOpen}

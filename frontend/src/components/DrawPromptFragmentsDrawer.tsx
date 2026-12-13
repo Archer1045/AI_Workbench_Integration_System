@@ -15,7 +15,7 @@ import {
   Tag,
   Tooltip,
 } from 'antd';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   DRAW_PROMPT_FRAGMENTS,
   type DrawPromptFragment,
@@ -47,6 +47,8 @@ export default function DrawPromptFragmentsDrawer({
   const [category, setCategory] = useState('');
   const [favoritesOnly, setFavoritesOnly] = useState(false);
   const [favorites, setFavorites] = useState<string[]>(loadFavorites);
+  const [visibleCount, setVisibleCount] = useState(40);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     localStorage.setItem(FAVORITES_KEY, JSON.stringify(favorites));
@@ -78,6 +80,11 @@ export default function DrawPromptFragmentsDrawer({
         : [id, ...current],
     );
   };
+
+  useEffect(() => {
+    setVisibleCount(40);
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+  }, [category, favoritesOnly, keyword]);
 
   return (
     <Drawer
@@ -116,9 +123,19 @@ export default function DrawPromptFragmentsDrawer({
         </div>
 
         {items.length ? (
-          <List
-            dataSource={items}
-            renderItem={(item) => {
+          <div
+            className="draw-fragment-scroll"
+            ref={scrollRef}
+            onScroll={(event) => {
+              const el = event.currentTarget;
+              if (el.scrollTop + el.clientHeight >= el.scrollHeight - 120) {
+                setVisibleCount((value) => Math.min(value + 40, items.length));
+              }
+            }}
+          >
+            <List
+              dataSource={items.slice(0, visibleCount)}
+              renderItem={(item) => {
               const favorite = favorites.includes(item.id);
               return (
                 <List.Item className="draw-fragment-item">
@@ -156,7 +173,8 @@ export default function DrawPromptFragmentsDrawer({
                 </List.Item>
               );
             }}
-          />
+            />
+          </div>
         ) : (
           <Empty description="没有符合条件的提示词片段" />
         )}

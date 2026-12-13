@@ -1,6 +1,6 @@
 import { SearchOutlined } from '@ant-design/icons';
 import { Button, Empty, Input, Modal, Select, Space, Spin, Tag, Tooltip } from 'antd';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, type ExpressionPreset, type PresetScope } from '../api';
 import { isPresetHidden, PRESET_SCOPE_OPTIONS } from '../presetComposition';
 import { settingsStore } from '../stores/settings';
@@ -33,6 +33,8 @@ export default function ExpressionPresetsModal({
   const [intensity, setIntensity] = useState('');
   const [characterScope, setCharacterScope] = useState('');
   const [scope, setScope] = useState<PresetScope>('all');
+  const [visibleCount, setVisibleCount] = useState(40);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -62,6 +64,11 @@ export default function ExpressionPresetsModal({
     setCharacterScope('');
     setScope('all');
   }, [open]);
+
+  useEffect(() => {
+    setVisibleCount(40);
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+  }, [keyword, category, intensity, characterScope]);
 
   const availableItems = useMemo(
     () => items.filter((item) => !isPresetHidden(item, restrictionEnabled)),
@@ -161,8 +168,17 @@ export default function ExpressionPresetsModal({
         {!loading && filteredItems.length === 0 ? (
           <Empty description="没有符合条件的表情预设" />
         ) : (
-          <div className="expression-presets-grid">
-            {filteredItems.map((preset) => (
+          <div
+            className="expression-presets-grid"
+            ref={scrollRef}
+            onScroll={(event) => {
+              const el = event.currentTarget;
+              if (el.scrollTop + el.clientHeight >= el.scrollHeight - 120) {
+                setVisibleCount((value) => Math.min(value + 40, filteredItems.length));
+              }
+            }}
+          >
+            {filteredItems.slice(0, visibleCount).map((preset) => (
               <article className="expression-preset-card" key={preset.id}>
                 {preset.thumbnail ? (
                   <img

@@ -1,5 +1,5 @@
 // 工作台主布局：服务状态栏 + 四个工作区
-import { Button, Layout, Menu, Popover, Space, Switch, Tabs, Tag, Tooltip } from "antd";
+import { Button, Layout, Menu, Popover, Segmented, Space, Switch, Tabs, Tag, Tooltip } from "antd";
 import { lazy, Suspense, useEffect } from "react";
 import AutoShutdownBanner from "./components/AutoShutdownBanner";
 import GpuMonitor from "./components/GpuMonitor";
@@ -17,6 +17,8 @@ import {
   toggleRestriction,
 } from "./stores/settings";
 import { uiStore, type TabKey } from "./stores/ui";
+import { setThemeMode, themeStore, type ThemeMode } from "./stores/theme";
+import { THEME_OPTIONS } from "./theme/tokens";
 import { NAV_GROUPS } from "./navigation";
 
 const AIDrawingWorkspace = lazy(() => import("./components/AIDrawingWorkspace"));
@@ -160,6 +162,12 @@ export default function App() {
           disabledOverflow
         />
         <Space wrap className="app-header-actions">
+          <Segmented
+            size="small"
+            value={themeStore.mode}
+            options={THEME_OPTIONS}
+            onChange={(value) => setThemeMode(value as ThemeMode)}
+          />
           <GpuMonitor />
           <TaskNotificationControl />
           <Tooltip title="全局内容限制：影响 AI 绘画、提示词 Agent 与情感陪伴；开启后拦截 NSFW 关键词，未成年相关内容始终拦截。">

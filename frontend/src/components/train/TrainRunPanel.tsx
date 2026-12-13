@@ -646,16 +646,10 @@ export default function TrainRunPanel() {
               <div>
                 <div className="train-section-title">训练日志</div>
                 <pre
+                  className="train-log"
                   style={{
                     margin: 0,
                     maxHeight: 260,
-                    overflow: 'auto',
-                    background: '#fafafa',
-                    border: '1px solid #f0f0f0',
-                    borderRadius: 6,
-                    padding: 10,
-                    fontSize: 12,
-                    lineHeight: 1.5,
                   }}
                 >
                   {job.log}

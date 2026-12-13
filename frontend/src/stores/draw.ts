@@ -52,6 +52,8 @@ export interface GroupComposition {
   character_regions?: CharacterRegion[];
   /** 有角色块时为 true，后端走「先出底图、再逐个重绘角色」的两段式流程。 */
   role_mode?: boolean;
+  /** 分档（渔渔 12.1）：plain=纯文本保统一构图、area=双人硬分区、role=两阶段精修。 */
+  mode_kind?: 'plain' | 'area' | 'role';
 }
 
 export interface SharedTagBlock {
@@ -117,6 +119,7 @@ interface DrawState {
   loraStrengths: Record<string, { model: number; clip: number }>;
   lorasVersion: number;
   generating: boolean;
+  submitting: boolean;
   status: string;
   batchId: string;
   total: number;
@@ -402,6 +405,7 @@ export const drawStore = useStore<DrawState>({
   loraStrengths: saved?.loraStrengths ?? {},
   lorasVersion: 0,
   generating: false,
+  submitting: false,
   status: '',
   batchId: '',
   total: 0,
@@ -664,10 +668,48 @@ export function buildCharacterRegions(regionPrompts: string[]): CharacterRegion[
   });
 }
 
+/** 互动词：命中时优先纯文本，保持全图统一构图（渔渔 12.1）。 */
+const INTERACTION_WORDS = [
+  'hug',
+  'hugging',
+  'kiss',
+  'kissing',
+  'embrace',
+  'embracing',
+  'cuddle',
+  'cuddling',
+  'holding hands',
+  'hand-holding',
+  'hand holding',
+  'on lap',
+  'lap sitting',
+  'piggyback',
+  'touching',
+  'caress',
+  'caressing',
+  'snuggle',
+  'snuggling',
+  '拥抱',
+  '相拥',
+  '接吻',
+  '亲吻',
+  '牵手',
+  '抱着',
+  '依偎',
+  '贴身',
+];
+
+function hasInteractionCue(text: string): boolean {
+  const lower = text.toLowerCase();
+  return INTERACTION_WORDS.some((word) => lower.includes(word));
+}
+
 /**
  * 装配一组提示词。
- * 没有角色块时与旧行为逐字一致；有角色块时拆成两个产物：
- * 全局段只放人数声明、场景与普通标签，角色外观只进各自分区，避免全图文本把两套外观混在一起。
+ * 没有角色块时与旧行为逐字一致；有角色块时按渔渔 12.1 分三档：
+ * 命中互动词 → 纯文本（角色外观并入全局，保统一构图）；
+ * 三人及以上 → 两阶段精修（role_mode）；
+ * 双人并排/接触少 → 硬 area 高级选项。
  */
 export function composeGroupPayload(
   group: DrawGroup,
@@ -688,21 +730,37 @@ export function composeGroupPayload(
     .filter((block) => block.position === 'suffix')
     .flatMap((block) => splitTagList(block.tags));
   const declaration = roleCountDeclaration(roleBlocks.map((block) => block.roleSlot as RoleSlot));
-  // 分区只能规定「这块画面是谁」，规定不了「两个人怎么互动」；
-  // 联动、相对位置这类跨角色信息必须留在全局段，否则每个分区各画各的，出来就是两张图拼在一起。
-  const interactionCue =
-    roleBlocks.length >= 2
-      ? [`${roleBlocks.length} characters in the same scene`, 'interacting with each other']
-      : [];
-  const prompt = dedupeTags([
+  const regionPrompts = roleBlocks.map((block) => roleBlockTags(block).join(', '));
+  const roleTags = roleBlocks.flatMap((block) => roleBlockTags(block));
+  const globalSegments = dedupeTags([
     ...(declaration ? [declaration] : []),
-    ...interactionCue,
     ...prefixTags,
     ...splitTagList(group.prompt),
     ...suffixTags,
-  ]).join(', ');
-  const regionPrompts = roleBlocks.map((block) => roleBlockTags(block).join(', '));
-  return { prompt, character_regions: buildCharacterRegions(regionPrompts), role_mode: true };
+  ]);
+  // 互动语义是跨角色的：一旦出现拥抱/接吻等词，分区会把每个人各画各的，
+  // 所以优先纯文本，让模型自己安排构图（record 27939 的对比结论）。
+  if (hasInteractionCue([...globalSegments, ...roleTags].join(', '))) {
+    const prompt = dedupeTags([...globalSegments, ...roleTags]).join(', ');
+    return { prompt, mode_kind: 'plain' };
+  }
+  // 三人及以上：每个分区只剩三分之一宽，硬 area 会互抢，走两阶段精修。
+  if (roleBlocks.length >= 3) {
+    const prompt = dedupeTags([
+      ...globalSegments,
+      `${roleBlocks.length} characters in the same scene`,
+      'interacting with each other',
+    ]).join(', ');
+    return {
+      prompt,
+      character_regions: buildCharacterRegions(regionPrompts),
+      role_mode: true,
+      mode_kind: 'role',
+    };
+  }
+  // 双人并排、接触少：硬 area 可作为高级选项，但不进两阶段。
+  const prompt = dedupeTags([...globalSegments, '2 characters in the same scene']).join(', ');
+  return { prompt, character_regions: buildCharacterRegions(regionPrompts), mode_kind: 'area' };
 }
 
 export function updateGroupCount(id: string, count: number): void {
@@ -825,6 +883,7 @@ async function validatePrompts(): Promise<boolean> {
 
 async function pollBatch(batchId: string): Promise<void> {
   drawStore.batchId = batchId;
+  let saveErrorWarned = false;
   while (true) {
     const jobRes = await api.get<BatchJob>(`/draw/batch/${batchId}`);
     const job = jobRes.data;
@@ -833,6 +892,15 @@ async function pollBatch(batchId: string): Promise<void> {
     drawStore.elapsedSeconds = batchElapsedSeconds(job);
     drawStore.elapsedSyncedAt = Date.now();
     drawStore.results = job.results || [];
+    if (!saveErrorWarned) {
+      const failedItem = drawStore.results.find((item) => item.save_error);
+      if (failedItem) {
+        saveErrorWarned = true;
+        message.warning(
+          `有图片保存失败，已重试 2 次仍回退到 ComfyUI 临时地址：${failedItem.save_error}`,
+        );
+      }
+    }
     drawStore.status =
       job.status === 'running'
         ? `正在生成 ${job.done}/${job.total} 张`
@@ -861,10 +929,18 @@ async function findActiveDrawBatch(): Promise<string> {
   }
 }
 
+// 角色模式串行生成的取消标记：runRoleGroups 读取，stopDraw 置位
+let activeRoleRequestId = '';
+let roleDrawStopped = false;
+
 // 角色模式：逐组逐张调单图接口，后端先出完整底图，再按角色逐个局部重绘。
 async function runRoleGroups(groups: DrawGroupInput[]): Promise<void> {
   const total = groups.reduce((sum, group) => sum + group.count, 0);
+  const requestId = `role-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  activeRoleRequestId = requestId;
+  roleDrawStopped = false;
   drawStore.generating = true;
+  drawStore.submitting = true;
   drawStore.status = '角色模式：先出底图，再逐个角色重绘...';
   drawStore.results = [];
   drawStore.batchId = '';
@@ -872,10 +948,13 @@ async function runRoleGroups(groups: DrawGroupInput[]): Promise<void> {
   drawStore.total = total;
   clearDrawLast();
   let done = 0;
+  let saveErrorWarned = false;
   try {
     for (const group of groups) {
       for (let index = 0; index < group.count; index += 1) {
+        if (roleDrawStopped) return;
         drawStore.status = `角色模式：第 ${done + 1}/${total} 张，底图生成中...`;
+        drawStore.submitting = false;
         const { data } = await api.post<DrawResult>('/draw', {
           model: drawStore.model,
           negative_prompt: drawStore.negativePrompt,
@@ -891,7 +970,16 @@ async function runRoleGroups(groups: DrawGroupInput[]): Promise<void> {
           prompt_document: group.prompt_document,
           character_regions: group.character_regions,
           role_mode: group.role_mode,
+          request_id: requestId,
         });
+        // 请求返回时已被新任务接管，丢弃这次结果
+        if (activeRoleRequestId !== requestId) return;
+        if (data.save_error && !saveErrorWarned) {
+          saveErrorWarned = true;
+          message.warning(
+            `有图片保存失败，已重试 2 次仍回退到 ComfyUI 临时地址：${data.save_error}`,
+          );
+        }
         done += 1;
         drawStore.done = done;
         drawStore.results = [data, ...drawStore.results];
@@ -899,15 +987,28 @@ async function runRoleGroups(groups: DrawGroupInput[]): Promise<void> {
       }
     }
   } catch (e) {
-    drawStore.status = `生成失败：${(e as Error).message}`;
+    if (activeRoleRequestId !== requestId) return;
+    if (roleDrawStopped) {
+      drawStore.status = `已停止（完成 ${done}/${total} 张）`;
+    } else {
+      drawStore.status = `生成失败：${(e as Error).message}`;
+    }
   } finally {
-    drawStore.generating = false;
+    // 只有当前任务还归自己管控时才收尾，避免覆盖用户刚发起的新任务状态
+    if (activeRoleRequestId === requestId) {
+      drawStore.generating = false;
+      drawStore.submitting = false;
+      activeRoleRequestId = '';
+    }
   }
 }
 
-// 提交批量绘画任务并轮询进度
+// 提交批量绘画任务并轮询进度；进入后立即锁住生成态，避免校验慢时被重复点击。
 export async function runDraw(): Promise<void> {
   if (drawStore.generating) return;
+  drawStore.generating = true;
+  drawStore.submitting = true;
+  drawStore.status = '正在提交...';
   const config = drawConfig();
   if (
     drawStore.steps == null ||
@@ -915,6 +1016,8 @@ export async function runDraw(): Promise<void> {
     drawStore.steps < config.steps_min ||
     drawStore.steps > config.steps_max
   ) {
+    drawStore.generating = false;
+    drawStore.submitting = false;
     message.warning(`请填写步数（${config.steps_min}-${config.steps_max}）`);
     return;
   }
@@ -923,10 +1026,16 @@ export async function runDraw(): Promise<void> {
     0,
   );
   if (proposedTotal > config.max_total_count) {
+    drawStore.generating = false;
+    drawStore.submitting = false;
     message.warning(`总张数最多 ${config.max_total_count} 张，请先减少各组张数`);
     return;
   }
-  if (!(await validatePrompts())) return;
+  if (!(await validatePrompts())) {
+    drawStore.generating = false;
+    drawStore.submitting = false;
+    return;
+  }
   const groups: DrawGroupInput[] = drawStore.groups
     .filter((group) => {
       if (group.enabled === false) return false;
@@ -940,7 +1049,7 @@ export async function runDraw(): Promise<void> {
         prompt: composition ? composition.prompt : group.prompt.trim(),
         // 有角色分区时不能同时提交结构化文档：后端会用文档重新拼 prompt，分区信息对不上。
         prompt_document:
-          composition?.character_regions?.length
+          composition?.mode_kind === 'plain' || composition?.character_regions?.length
             ? null
             : documentForGroupRequest(group, drawStore.negativePrompt),
         character_regions: composition?.character_regions,
@@ -952,14 +1061,18 @@ export async function runDraw(): Promise<void> {
       };
     });
   if (groups.length === 0) {
+    drawStore.generating = false;
+    drawStore.submitting = false;
     drawStore.status = '请至少填写一组提示词';
     return;
   }
   if (groups.some((group) => group.role_mode)) {
+    // 角色模式由 runRoleGroups 自己管理生成态，先复位避免被它的入口守卫拦下
+    drawStore.generating = false;
+    drawStore.submitting = false;
     await runRoleGroups(groups);
     return;
   }
-  drawStore.generating = true;
   drawStore.status = '正在提交任务...';
   drawStore.results = [];
   drawStore.batchId = '';
@@ -982,6 +1095,7 @@ export async function runDraw(): Promise<void> {
       lora_strengths: drawStore.loraStrengths,
       groups,
     });
+    drawStore.submitting = false;
     drawStore.batchId = data.batch_id;
     drawStore.total = data.total;
     saveDrawTask(data.batch_id);
@@ -990,6 +1104,7 @@ export async function runDraw(): Promise<void> {
     drawStore.status = `生成失败：${(e as Error).message}`;
   } finally {
     drawStore.generating = false;
+    drawStore.submitting = false;
     clearDrawTask();
   }
 }
@@ -1055,7 +1170,7 @@ export async function regenerateCurrent(seed?: number): Promise<void> {
           // 重绘必须走与首次生成相同的装配器，否则共享块和角色分区会被丢掉。
           prompt: composition ? composition.prompt : group.prompt.trim(),
           prompt_document:
-            composition?.character_regions?.length
+            composition?.mode_kind === 'plain' || composition?.character_regions?.length
               ? null
               : documentForGroupRequest(group, drawStore.negativePrompt),
           character_regions: composition?.character_regions,
@@ -1199,11 +1314,26 @@ export function clearDrawResult(): void {
 
 // 停止当前批量绘画任务
 export async function stopDraw(): Promise<void> {
-  if (!drawStore.batchId || !drawStore.generating) return;
+  if (!drawStore.generating) return;
+  if (drawStore.batchId) {
+    drawStore.status = '正在停止...';
+    try {
+      await api.post(`/draw/batch/${drawStore.batchId}/stop`);
+    } catch (e) {
+      drawStore.status = `停止失败：${(e as Error).message}`;
+    }
+    return;
+  }
+  if (!activeRoleRequestId) return;
+  // 角色模式串行生成：先置本地标记，再通知后端中断当前这张图
+  roleDrawStopped = true;
   drawStore.status = '正在停止...';
   try {
-    await api.post(`/draw/batch/${drawStore.batchId}/stop`);
-  } catch (e) {
-    drawStore.status = `停止失败：${(e as Error).message}`;
+    await api.post(`/draw/cancel/${encodeURIComponent(activeRoleRequestId)}`);
+    drawStore.status = '已停止';
+  } catch {
+    // 任务可能刚好结束，取消请求 404 属正常情况
+    drawStore.status = '已停止';
   }
+  drawStore.generating = false;
 }

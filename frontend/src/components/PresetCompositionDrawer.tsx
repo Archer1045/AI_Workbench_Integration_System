@@ -274,6 +274,7 @@ export default function PresetCompositionDrawer({
   onApply,
   onManageThumbnail,
   initialSelection,
+  embedded = false,
 }: {
   open: boolean;
   onClose: () => void;
@@ -284,6 +285,7 @@ export default function PresetCompositionDrawer({
   ) => void;
   onManageThumbnail?: (selection: PresetAssetSelection) => void;
   initialSelection?: PresetCompositionInitialSelection | null;
+  embedded?: boolean;
 }) {
   const { restrictionEnabled } = settingsStore;
   const runtimeConfig = getRuntimeConfig();
@@ -309,7 +311,10 @@ export default function PresetCompositionDrawer({
   const [singleSelections, setSingleSelections] = useState<SingleSelectionMap>({});
   const [multiSelections, setMultiSelections] = useState<SelectionMap>({});
   const [result, setResult] = useState<PresetCompositionResult | null>(null);
+  const [visibleCount, setVisibleCount] = useState(40);
   const handledInitialSelectionRef = useRef<number | null>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const maxVisibleCountRef = useRef(0);
 
   const presetKinds = useMemo(
     () =>
@@ -348,9 +353,9 @@ export default function PresetCompositionDrawer({
   }, [runtimeConfig.preset_composition.max_items]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!(open || embedded)) return;
     void loadCatalog();
-  }, [loadCatalog, open]);
+  }, [loadCatalog, open, embedded]);
 
   useEffect(() => {
     if (presetKinds.length === 0) return;
@@ -386,7 +391,23 @@ export default function PresetCompositionDrawer({
   }, [presetKinds, visibleByKind]);
 
   useEffect(() => {
-    if (!open || !initialSelection) return;
+    setVisibleCount(40);
+  }, [activeKind, keyword, categoryGroup, subcategory, intensity, extraFilter]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || !embedded) return;
+    const onScroll = () => {
+      if (el.scrollTop + el.clientHeight >= el.scrollHeight - 240) {
+        setVisibleCount((count) => Math.min(count + 40, maxVisibleCountRef.current));
+      }
+    };
+    el.addEventListener('scroll', onScroll);
+    return () => el.removeEventListener('scroll', onScroll);
+  }, [embedded]);
+
+  useEffect(() => {
+    if (!(open || embedded) || !initialSelection) return;
     if (handledInitialSelectionRef.current === initialSelection.token) return;
     const kind = presetKinds.find((item) => item.kind === initialSelection.kind);
     if (!kind) return;
@@ -409,7 +430,7 @@ export default function PresetCompositionDrawer({
         [kind.kind]: [...selected, { id: item.id, scope: 'all' }],
       };
     });
-  }, [initialSelection, open, presetKinds, presetMaps]);
+  }, [initialSelection, open, embedded, presetKinds, presetMaps]);
 
   const selectedSingleRows = presetKinds
     .filter((kind) => kind.selection_type === 'single')
@@ -759,6 +780,10 @@ export default function PresetCompositionDrawer({
 
   const renderTab = (kind: PresetKindMetadata) => {
     const items = filteredItemsForKind(kind);
+    const visibleItems = items.slice(0, visibleCount);
+    if (activeMetadata && kind.kind === activeMetadata.kind) {
+      maxVisibleCountRef.current = items.length;
+    }
     if (kind.selection_type === 'single') {
       const selected = selectedSingleRows.find((row) => row.kind.kind === kind.kind);
       return (
@@ -799,7 +824,7 @@ export default function PresetCompositionDrawer({
           )}
           <List
             loading={loading}
-            dataSource={items}
+            dataSource={visibleItems}
             style={{ marginTop: 8 }}
             renderItem={(item) => renderSingleItem(kind, item)}
           />
@@ -810,28 +835,21 @@ export default function PresetCompositionDrawer({
       <List
         className="preset-composition-list"
         loading={loading}
-        dataSource={items}
+        dataSource={visibleItems}
         renderItem={(item) => renderMultipleItem(kind, item)}
       />
     );
   };
 
-  return (
-    <>
-      <Drawer
-        title="预设组合"
-        width={typeof window !== 'undefined' && window.innerWidth < 900 ? '100vw' : 1180}
-        open={open}
-        onClose={onClose}
-        extra={
-          <Space>
-            <Tag color="blue">已选 {totalItems} / {maxItems}</Tag>
-            <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void loadCatalog()}>
-              刷新
-            </Button>
-          </Space>
-        }
-      >
+  const extra = (
+    <Space>
+      <Tag color="blue">已选 {totalItems} / {maxItems}</Tag>
+      <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void loadCatalog()}>
+        刷新
+      </Button>
+    </Space>
+  );
+  const body = (
         <div
           style={{
             display: 'grid',
@@ -1034,7 +1052,25 @@ export default function PresetCompositionDrawer({
             ) : null}
           </div>
         </div>
-      </Drawer>
+  );
+  return (
+    <>
+      {embedded ? (
+        <div className="preset-composition-embedded" ref={scrollRef}>
+          <div className="preset-composition-embedded-extra">{extra}</div>
+          {body}
+        </div>
+      ) : (
+        <Drawer
+          title="预设组合"
+          width={typeof window !== 'undefined' && window.innerWidth < 900 ? '100vw' : 1180}
+          open={open}
+          onClose={onClose}
+          extra={extra}
+        >
+          {body}
+        </Drawer>
+      )}
       <Modal
         title="保存预设组合"
         open={saveOpen}

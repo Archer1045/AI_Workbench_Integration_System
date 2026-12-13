@@ -1,6 +1,6 @@
 import { SearchOutlined } from '@ant-design/icons';
 import { Button, Empty, Input, Modal, Select, Space, Spin, Tag, Tooltip } from 'antd';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, type PresetScope, type WaterPreset } from '../api';
 import { PRESET_SCOPE_OPTIONS } from '../presetComposition';
 
@@ -30,6 +30,8 @@ export default function WaterPresetsModal({
   const [waterLevel, setWaterLevel] = useState('');
   const [target, setTarget] = useState('');
   const [scope, setScope] = useState<PresetScope>('all');
+  const [visibleCount, setVisibleCount] = useState(40);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -59,6 +61,11 @@ export default function WaterPresetsModal({
     setTarget('');
     setScope('all');
   }, [open]);
+
+  useEffect(() => {
+    setVisibleCount(40);
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+  }, [keyword, category, waterLevel, target]);
 
   const filteredItems = useMemo(() => {
     const query = keyword.trim().toLowerCase();
@@ -152,8 +159,17 @@ export default function WaterPresetsModal({
         {!loading && filteredItems.length === 0 ? (
           <Empty description="没有符合条件的水中玩法" />
         ) : (
-          <div className="water-presets-grid">
-            {filteredItems.map((preset) => (
+          <div
+            className="water-presets-grid"
+            ref={scrollRef}
+            onScroll={(event) => {
+              const el = event.currentTarget;
+              if (el.scrollTop + el.clientHeight >= el.scrollHeight - 120) {
+                setVisibleCount((value) => Math.min(value + 40, filteredItems.length));
+              }
+            }}
+          >
+            {filteredItems.slice(0, visibleCount).map((preset) => (
               <article className="water-preset-card" key={preset.id}>
                 <div className="water-preset-heading">
                   <div>

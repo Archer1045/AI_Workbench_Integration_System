@@ -304,7 +304,7 @@ export default function ClothingPresetsModal({
         dataSource={filteredItems}
         loading={loading}
         size="small"
-        pagination={false}
+        pagination={{ pageSize: 40, showSizeChanger: false, size: 'small' }}
         tableLayout="fixed"
         scroll={{ y: 420 }}
       />

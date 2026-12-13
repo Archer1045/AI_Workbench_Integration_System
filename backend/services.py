@@ -46,6 +46,7 @@ def gpu_status() -> dict:
         "disk_total_gb": 0,
         "process_memory_mb": 0,
         "active_models": [],
+        "collect_errors": [],
     }
     try:
         cpu_percent = psutil.cpu_percent(interval=None)
@@ -63,8 +64,8 @@ def gpu_status() -> dict:
                 "process_memory_mb": int(process_memory / 1024 / 1024),
             }
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        data["collect_errors"].append(f"CPU/内存/磁盘采集失败：{exc}")
     try:
         result = subprocess.run(
             [
@@ -88,16 +89,16 @@ def gpu_status() -> dict:
                         "power_w": int(float(parts[4])),
                     }
                 )
-    except Exception:
-        pass
+    except Exception as exc:
+        data["collect_errors"].append(f"GPU 采集失败：{exc}")
     try:
         models = requests.get(OLLAMA_URL + "/api/ps", timeout=5).json().get("models", [])
         data["active_models"] = [
             {"name": str(model.get("name") or ""), "size_mb": round((model.get("size") or 0) / 1024 / 1024)}
             for model in models
         ]
-    except Exception:
-        pass
+    except Exception as exc:
+        data["collect_errors"].append(f"Ollama 模型列表采集失败：{exc}")
     return data
 
 

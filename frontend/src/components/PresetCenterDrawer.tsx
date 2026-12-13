@@ -1,10 +1,19 @@
-import { AppstoreOutlined, PictureOutlined, UserOutlined } from '@ant-design/icons';
-import { Alert, Button, Drawer, Space, Tabs } from 'antd';
+import { Drawer, Tabs } from 'antd';
 import { useEffect, useState } from 'react';
+import { type PresetComposition, type PresetCompositionResult } from '../api';
 import {
   loadPresetCenterState,
   savePresetCenterState,
 } from '../presetLibraryState';
+import type { PresetAssetSelection } from '../stores/presetAssetStore';
+import CharacterAppearanceModal, {
+  type CharacterAppearanceResult,
+} from './CharacterAppearanceModal';
+import PresetAssetWorkshopPanel from './PresetAssetWorkshopPanel';
+import PresetCompositionDrawer, {
+  type PresetCompositionApplyMode,
+  type PresetCompositionInitialSelection,
+} from './PresetCompositionDrawer';
 import PresetLibraryPanel, {
   type PresetLibraryApplyOptions,
   type PresetLibraryItem,
@@ -20,9 +29,18 @@ export interface PresetCenterDrawerProps {
   ) => void;
   onAddToComposition?: (kind: string, item: PresetLibraryItem) => void;
   onManageThumbnail?: (kind: string, item: PresetLibraryItem) => void;
-  onOpenComposition?: () => void;
-  onOpenWorkshop?: () => void;
-  onOpenCharacter?: () => void;
+  onApplyComposition?: (
+    result: PresetCompositionResult,
+    composition: PresetComposition,
+    mode: PresetCompositionApplyMode,
+  ) => void;
+  onCompositionInitialSelection?: PresetCompositionInitialSelection | null;
+  onManageCompositionThumbnail?: (selection: PresetAssetSelection) => void;
+  onApplyCharacter?: (apply: {
+    scope: 'current' | 'all';
+    result: CharacterAppearanceResult;
+  }) => void;
+  onManageCharacterThumbnail?: (selection: PresetAssetSelection) => void;
 }
 
 export default function PresetCenterDrawer({
@@ -31,9 +49,11 @@ export default function PresetCenterDrawer({
   onApply,
   onAddToComposition,
   onManageThumbnail,
-  onOpenComposition,
-  onOpenWorkshop,
-  onOpenCharacter,
+  onApplyComposition,
+  onCompositionInitialSelection,
+  onManageCompositionThumbnail,
+  onApplyCharacter,
+  onManageCharacterThumbnail,
 }: PresetCenterDrawerProps) {
   const [activeSection, setActiveSection] = useState(
     () => loadPresetCenterState().activeSection,
@@ -60,52 +80,36 @@ export default function PresetCenterDrawer({
       key: 'composition',
       label: '预设组合',
       children: (
-        <Space direction="vertical" style={{ width: '100%' }}>
-          <Alert
-            type="info"
-            showIcon
-            message="预设组合会把多个类型合并为同一个最终提示词。"
-          />
-          <Button
-            type="primary"
-            icon={<AppstoreOutlined />}
-            onClick={onOpenComposition}
-          >
-            打开预设组合
-          </Button>
-        </Space>
+        <PresetCompositionDrawer
+          embedded
+          open
+          onClose={() => undefined}
+          onApply={(result, composition, mode) => {
+            onApplyComposition?.(result, composition, mode);
+          }}
+          onManageThumbnail={onManageCompositionThumbnail}
+          initialSelection={onCompositionInitialSelection}
+        />
       ),
     },
     {
       key: 'workshop',
       label: '预设工坊',
-      children: (
-        <Space direction="vertical" style={{ width: '100%' }}>
-          <Alert
-            type="info"
-            showIcon
-            message="用于管理候选图、版本和缩略图。可在浏览预设时直接进入指定预设。"
-          />
-          <Button icon={<PictureOutlined />} onClick={onOpenWorkshop}>
-            打开预设工坊
-          </Button>
-        </Space>
-      ),
+      children: <PresetAssetWorkshopPanel />,
     },
     {
       key: 'character',
       label: '角色工具',
       children: (
-        <Space direction="vertical" style={{ width: '100%' }}>
-          <Alert
-            type="info"
-            showIcon
-            message="查询、填写和管理角色外貌与默认服装。"
-          />
-          <Button icon={<UserOutlined />} onClick={onOpenCharacter}>
-            打开角色外貌
-          </Button>
-        </Space>
+        <CharacterAppearanceModal
+          embedded
+          open
+          onClose={() => undefined}
+          onApply={(apply) => {
+            onApplyCharacter?.(apply);
+          }}
+          onManageThumbnail={onManageCharacterThumbnail}
+        />
       ),
     },
   ];

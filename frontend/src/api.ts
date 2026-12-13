@@ -1148,6 +1148,7 @@ export interface GpuInfo {
   disk_total_gb: number;
   process_memory_mb: number;
   active_models: GpuActiveModel[];
+  collect_errors?: string[];
 }
 
 export interface BackupItem {
@@ -1162,6 +1163,7 @@ export interface DrawResult {
   image_url: string;
   comfy_url?: string;
   saved_path?: string;
+  save_error?: string;
   seed?: number;
   elapsed?: number;
   group_index?: number;

@@ -913,6 +913,7 @@ def generate(
     character_regions: list[dict] | None = None,
     region_base_strength: float = REGION_BASE_STRENGTH,
     region_mode: str = config.DRAW_REGION_MODE,
+    cancel_event: threading.Event | None = None,
 ) -> dict:
     if timeout is None:
         timeout = config.COMFY_GENERATE_TIMEOUT
@@ -944,6 +945,12 @@ def generate(
 
     deadline = time.time() + timeout
     while time.time() < deadline:
+        if cancel_event is not None and cancel_event.is_set():
+            try:
+                requests.post(COMFY_URL + "/interrupt", timeout=5)
+            except Exception:
+                pass
+            raise GenerationCancelled(f"generation cancelled: {prompt_id}")
         history = requests.get(COMFY_URL + f"/history/{prompt_id}", timeout=10).json()
         if prompt_id in history:
             entry = history[prompt_id]
@@ -958,23 +965,32 @@ def generate(
                         comfy_url = f"{COMFY_URL}/view?{query}"
                         saved_path = None
                         image_url = comfy_url
-                        try:
-                            image_response = requests.get(comfy_url, timeout=30)
-                            image_response.raise_for_status()
-                            filename = f"anima_{datetime.now():%Y%m%d_%H%M%S}_{str(seed)[-8:]}.png"
-                            target_dir = Path(output_dir) if output_dir else AI_PRODUCT_DIR
-                            target_dir.mkdir(parents=True, exist_ok=True)
-                            target = target_dir / filename
-                            target.write_bytes(image_response.content)
-                            saved_path = str(target)
-                            image_url = f"/api/test-images/{filename}" if output_dir else f"/api/images/{filename}"
-                        except Exception:
-                            pass
+                        save_error = ""
+                        # 保存失败仍保留 ComfyUI 临时地址降级，但先重试 2 次（网络抖动可恢复），
+                        # 仍失败则把原因带回上层，由前端提示用户。
+                        for attempt in range(3):
+                            try:
+                                image_response = requests.get(comfy_url, timeout=30)
+                                image_response.raise_for_status()
+                                filename = f"anima_{datetime.now():%Y%m%d_%H%M%S}_{str(seed)[-8:]}.png"
+                                target_dir = Path(output_dir) if output_dir else AI_PRODUCT_DIR
+                                target_dir.mkdir(parents=True, exist_ok=True)
+                                target = target_dir / filename
+                                target.write_bytes(image_response.content)
+                                saved_path = str(target)
+                                image_url = f"/api/test-images/{filename}" if output_dir else f"/api/images/{filename}"
+                                save_error = ""
+                                break
+                            except Exception as exc:
+                                save_error = str(exc)
+                                if attempt < 2:
+                                    time.sleep(0.5 * (attempt + 1))
                         return {
                             "prompt_id": prompt_id,
                             "image_url": image_url,
                             "comfy_url": comfy_url,
                             "saved_path": saved_path,
+                            "save_error": save_error,
                             "seed": seed,
                             "elapsed": round(time.time() - start, 1),
                         }

@@ -285,7 +285,16 @@ DRAW_REGION_BASE_STRENGTH = _env_float("DRAW_REGION_BASE_STRENGTH", 0.6)
 # 角色分区的出图模式：area = 硬区域裁切（身份隔离强、互动弱），mask = 软掩码（latent 不裁切，按 mask 加权）。
 DRAW_REGION_MODE = _env("DRAW_REGION_MODE", "area")
 # 角色模式局部重绘强度：太高会改动姿势，太低换不掉发色和服装。
+# 角色模式重绘 denoise：0.7 是默认起点；0.75 只在「发色仍不改但姿势身份正常」时追加一次（渔渔 12.4）。
+# 角色模式默认走纯文本一次构图（渔渔 2026-12-12 十：成功即完成，不自动重绘）。
+# text：纯文本底图，成功即完成；regional：底图带角色区域条件（实验）；
+# inpaint：底图后按角色逐个重绘（可选补救，不默认）。
+DRAW_ROLE_PIPELINE_MODE = _env("DRAW_ROLE_PIPELINE_MODE", "text")
 DRAW_ROLE_DENOISE = _env_float("DRAW_ROLE_DENOISE", 0.7)
+# 角色模式局部重绘步数：底图默认 18，精修阶段降到 12-14 是渔渔 12.5 建议的首个降本档位。
+DRAW_ROLE_INPAINT_STEPS = _env_int("DRAW_ROLE_INPAINT_STEPS", 14)
+# 单个角色局部重绘失败后的重试次数（只重绘失败角色，不回退重跑成功角色）。
+DRAW_ROLE_INPAINT_FAILED_RETRY = _env_int("DRAW_ROLE_INPAINT_FAILED_RETRY", 1)
 DRAW_GROUP_COUNT_MIN = _env_int("DRAW_GROUP_COUNT_MIN", 1)
 DRAW_MAX_GROUP_COUNT = _env_int("DRAW_MAX_GROUP_COUNT", 20)
 DRAW_MAX_TOTAL_COUNT = _env_int("DRAW_MAX_TOTAL_COUNT", 300)

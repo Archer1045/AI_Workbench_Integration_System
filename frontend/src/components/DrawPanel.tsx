@@ -495,6 +495,7 @@ export default function DrawPanel({
     loraStrengths,
     lorasVersion,
     generating,
+    submitting,
     status,
     total,
     done,
@@ -517,6 +518,24 @@ export default function DrawPanel({
 
   // 当前预览图的文件大小：走 HEAD 拿 Content-Length，失败就不显示
   const previewImageUrl = results[previewIndex]?.image_url || '';
+
+  // 预览框比例：用图片自然尺寸（画布尺寸兜底），加载前用当前画布尺寸
+  const [previewAspect, setPreviewAspect] = useState('');
+  useEffect(() => {
+    setPreviewAspect('');
+    if (!previewImageUrl) return;
+    let cancelled = false;
+    const probe = document.createElement('img');
+    probe.onload = () => {
+      if (!cancelled && probe.naturalWidth > 0 && probe.naturalHeight > 0) {
+        setPreviewAspect(`${probe.naturalWidth} / ${probe.naturalHeight}`);
+      }
+    };
+    probe.src = previewImageUrl;
+    return () => {
+      cancelled = true;
+    };
+  }, [previewImageUrl]);
   useEffect(() => {
     if (!previewImageUrl) {
       setPreviewFileSize('');
@@ -2953,6 +2972,11 @@ export default function DrawPanel({
                   .split(',')
                   .map((tag) => tag.trim())
                   .filter(Boolean).length;
+                // 角色块按共享块列表里的出现顺序编号成「角色 A/B/…」，不再只显示性别。
+                const roleIndex = isRoleBlock(block)
+                  ? sharedBlocks.filter((item) => isRoleBlock(item)).findIndex((item) => item.id === block.id)
+                  : -1;
+                const roleLabel = roleIndex >= 0 ? String.fromCharCode(65 + roleIndex) : '';
                 return (
                   <div className="shared-block-row" key={block.id}>
                     <span className="shared-block-name" title={block.name}>
@@ -2960,7 +2984,7 @@ export default function DrawPanel({
                     </span>
                     {isRoleBlock(block) ? (
                       <Tag color="magenta">
-                        {`角色·${block.roleSlot === 'female' ? '女' : block.roleSlot === 'male' ? '男' : '其他'}`}
+                        {`角色 ${roleLabel} · ${block.roleSlot === 'female' ? '女' : block.roleSlot === 'male' ? '男' : '其他'}`}
                       </Tag>
                     ) : null}
                     <Tag color={block.position === 'prefix' ? 'geekblue' : 'purple'}>
@@ -3591,17 +3615,22 @@ export default function DrawPanel({
               />
             ) : null}
             <div className="preview-main">
-              {results[previewIndex] ? (
-                <Image
-                  src={results[previewIndex].image_url}
-                  alt={`第${(results[previewIndex].group_index ?? 0) + 1}组-第${(results[previewIndex].image_index ?? 0) + 1}张`}
-                  className="preview-image"
-                  style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain' }}
-                  preview={{ mask: false }}
-                />
-              ) : (
-                <div className="preview-empty">暂无预览</div>
-              )}
+              <div
+                className="preview-sheet"
+                style={{ aspectRatio: previewAspect || `${width} / ${height}` }}
+              >
+                {results[previewIndex] ? (
+                  <Image
+                    src={results[previewIndex].image_url}
+                    alt={`第${(results[previewIndex].group_index ?? 0) + 1}组-第${(results[previewIndex].image_index ?? 0) + 1}张`}
+                    className="preview-image"
+                    style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain' }}
+                    preview={{ mask: false }}
+                  />
+                ) : (
+                  <div className="preview-empty">暂无预览</div>
+                )}
+              </div>
             </div>
             {results.length > 0 ? (
               <Button
@@ -3811,13 +3840,17 @@ export default function DrawPanel({
           </span>
         </div>
         <Space wrap>
-          <Button icon={<SettingOutlined />} onClick={() => setSettingsOpen(true)}>
+          <Button icon={<SettingOutlined />} disabled={generating} onClick={() => setSettingsOpen(true)}>
             生成设置
           </Button>
           <Button type="primary" loading={generating} onClick={() => void runDraw()}>
-            {generating ? '生成中' : `生成图片 · ${totalRequested} 张`}
+            {generating
+              ? submitting
+                ? '提交中…'
+                : '生成中'
+              : `生成图片 · ${totalRequested} 张`}
           </Button>
-          {generating ? (
+          {generating && !submitting ? (
             <Button danger icon={<StopOutlined />} onClick={() => void stopDraw()}>
               停止
             </Button>
@@ -4050,7 +4083,7 @@ export default function DrawPanel({
           dataSource={filteredPosePresets}
           loading={poseLoading}
           size="small"
-          pagination={false}
+          pagination={{ pageSize: 40, showSizeChanger: false, size: 'small' }}
           tableLayout="fixed"
           scroll={{ y: 420 }}
         />
@@ -4068,18 +4101,16 @@ export default function DrawPanel({
             label: item.label,
           });
         }}
-        onOpenComposition={() => {
-          setCompositionInitialSelection(null);
+        onApplyComposition={applyPresetComposition}
+        onCompositionInitialSelection={compositionInitialSelection}
+        onManageCompositionThumbnail={(selection) => {
           setPresetCenterOpen(false);
-          setPresetCompositionOpen(true);
+          openPresetAssetWorkshop(selection);
         }}
-        onOpenWorkshop={() => {
+        onApplyCharacter={applyCharacterAppearance}
+        onManageCharacterThumbnail={(selection) => {
           setPresetCenterOpen(false);
-          openPresetAssetWorkshop();
-        }}
-        onOpenCharacter={() => {
-          setPresetCenterOpen(false);
-          setCharacterAppearanceOpen(true);
+          openPresetAssetWorkshop(selection);
         }}
       />
       <OutfitSetDrawer

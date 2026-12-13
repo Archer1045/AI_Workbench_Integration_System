@@ -890,7 +890,7 @@ export default function TrainDataPanel() {
             <Checkbox.Group value={crawlSelected} onChange={(values) => setCrawlSelected(values as number[])} style={{ width: '100%' }}>
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(150px, 1fr))', gap: 12, maxHeight: 420, overflowY: 'auto' }}>
                 {crawlPosts.map((post) => (
-                  <div key={post.id} style={{ border: '1px solid #e5e7eb', borderRadius: 8, padding: 6 }}>
+                  <div key={post.id} style={{ border: '1px solid var(--w-border)', borderRadius: 8, padding: 6 }}>
                     <Checkbox value={post.id}>
                       <Image src={post.preview_url} alt={`post ${post.id}`} style={{ width: '100%', height: 150, objectFit: 'cover' }} />
                     </Checkbox>

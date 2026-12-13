@@ -144,6 +144,11 @@ export default function GpuMonitor() {
         point={{ size: 2 }}
         yAxis={{ title: { text: '显存 MB' } }}
       />
+      {info && info.collect_errors && info.collect_errors.length > 0 ? (
+        <div className="gpu-monitor-error">
+          采集异常：{info.collect_errors.join('；')}
+        </div>
+      ) : null}
       {error ? <div className="gpu-monitor-error">GPU 数据获取失败</div> : null}
     </div>
   );

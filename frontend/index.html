@@ -4,6 +4,11 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>AI工作台</title>
+    <script>
+      // 首屏按本地保存的主题设置根节点，避免切换后刷新闪一下
+      document.documentElement.dataset.theme =
+        localStorage.getItem('rider-studio:theme') === 'engine' ? 'engine' : 'studio';
+    </script>
   </head>
   <body>
     <div id="root"></div>

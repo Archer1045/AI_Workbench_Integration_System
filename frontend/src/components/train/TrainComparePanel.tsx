@@ -607,7 +607,7 @@ export default function TrainComparePanel() {
                 style={{
                   flex: 1,
                   minWidth: 0,
-                  background: '#fafafa',
+                  background: 'var(--w-surface-muted)',
                   borderRadius: 8,
                   padding: 8,
                   display: 'flex',

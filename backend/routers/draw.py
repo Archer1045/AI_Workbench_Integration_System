@@ -30,6 +30,7 @@ import task_resources
 from comfy_worker import (
     DEFAULT_MODEL,
     LORAS_DIR,
+    GenerationCancelled,
     _read_safetensors_header,
     classify_lora_purpose,
     generate,
@@ -106,6 +107,11 @@ BATCH_JOBS: dict[str, dict] = {}
 BATCH_LOCK = threading.Lock()
 ACTIVE_BATCH_LOCK = threading.Lock()
 ACTIVE_BATCH_ID: str | None = None
+
+# 角色模式单图任务的取消标记：request_id -> threading.Event
+ROLE_DRAW_CANCELS: dict[str, threading.Event] = {}
+ROLE_DRAW_LOCK = threading.Lock()
+ROLE_REQUEST_ID_RE = re.compile(r"^[0-9a-zA-Z_-]{8,64}$")
 
 
 TURBO_LORA_STEM = "anima-turbo-lora-v0.2"
@@ -196,10 +202,13 @@ def _generate_with_error_retries(
     character_regions: list[dict] | None = None,
     region_base_strength: float | None = None,
     region_mode: str = config.DRAW_REGION_MODE,
+    cancel_event: threading.Event | None = None,
 ) -> dict:
     """生成单张候选图，只对生成异常做有限重试。"""
     last_error: Exception | None = None
     for attempt in range(MAX_GENERATE_RETRIES + 1):
+        if cancel_event is not None and cancel_event.is_set():
+            raise GenerationCancelled("generation cancelled")
         try:
             return generate(
                 prompt=prompt,
@@ -221,7 +230,10 @@ def _generate_with_error_retries(
                     else config.DRAW_REGION_BASE_STRENGTH
                 ),
                 region_mode=region_mode,
+                cancel_event=cancel_event,
             )
+        except GenerationCancelled:
+            raise
         except Exception as exc:  # noqa: BLE001
             last_error = exc
             if attempt < MAX_GENERATE_RETRIES:
@@ -525,6 +537,7 @@ def _generate_with_people_guard(
     character_regions: list[dict] | None = None,
     region_base_strength: float | None = None,
     region_mode: str = config.DRAW_REGION_MODE,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[dict, dict | None, dict | None]:
     """生成图片，并在多人提示词人数不符时换 seed 和增强提示重试。"""
     # 分区模式下每个分区就是一个角色，期望人数直接取有效分区数。
@@ -548,6 +561,7 @@ def _generate_with_people_guard(
         character_regions=character_regions,
         region_base_strength=region_base_strength,
         region_mode=region_mode,
+        cancel_event=cancel_event,
     )
     review = _maybe_visual_review(result.get("saved_path"), prompt)
     if expected is None or expected < 1:
@@ -584,6 +598,8 @@ def _generate_with_people_guard(
         retry_prompt = _strengthen_people_prompt(prompt, expected)
         retry_negative = _strengthen_negative_prompt(negative_prompt)
         for attempt in range(2, MAX_GROUP_CANDIDATES + 1):
+            if cancel_event is not None and cancel_event.is_set():
+                raise GenerationCancelled("generation cancelled")
             candidate_seed = _new_retry_seed(current_seed)
             try:
                 candidate_result = _generate_with_error_retries(
@@ -602,7 +618,10 @@ def _generate_with_people_guard(
                     character_regions=character_regions,
                     region_base_strength=region_base_strength,
                     region_mode=region_mode,
+                    cancel_event=cancel_event,
                 )
+            except GenerationCancelled:
+                raise
             except Exception as exc:  # noqa: BLE001
                 guard.setdefault("candidate_errors", []).append(
                     {"attempt": attempt, "error": str(exc)[:200]}
@@ -659,6 +678,8 @@ def _generate_with_people_guard(
         return result, review, guard
 
     while failure_reason and guard["retries"] < MAX_PEOPLE_GUARD_RETRIES:
+        if cancel_event is not None and cancel_event.is_set():
+            raise GenerationCancelled("generation cancelled")
         guard["retries"] += 1
         guard["attempts"] += 1
         guard["strengthened"] = True
@@ -682,7 +703,10 @@ def _generate_with_people_guard(
                 lora_strength_clip,
                 lora_strengths,
                 character_regions=character_regions,
+                cancel_event=cancel_event,
             )
+        except GenerationCancelled:
+            raise
         except Exception as exc:  # noqa: BLE001
             guard["passed"] = False
             guard["retry_error"] = str(exc)
@@ -730,6 +754,7 @@ def _generate_and_record(
     character_regions: list[dict] | None = None,
     region_base_strength: float | None = None,
     region_mode: str = config.DRAW_REGION_MODE,
+    cancel_event: threading.Event | None = None,
 ) -> dict:
     """生成一张满足人数守门的图，并写入一条数据库记录。"""
     prompt, negative_prompt = _prepare_prompts(prompt, negative_prompt)
@@ -770,6 +795,7 @@ def _generate_and_record(
             character_regions=character_regions,
             region_base_strength=region_base_strength,
             region_mode=region_mode,
+            cancel_event=cancel_event,
         )
         duration = round(time.time() - started, 2)
         database.finish_draw(
@@ -2275,26 +2301,52 @@ def restore_batch_jobs() -> None:
 
 
 def _role_pipeline_mask_png(width: int, height: int, region: dict) -> bytes:
-    """把分区坐标转成白内黑外的羽化蒙版，供局部重绘使用。"""
+    """把分区坐标转成「头肩椭圆」羽化蒙版，供局部重绘使用。
+
+    整条竖矩形会把身体姿势一起重绘，容易改掉底图构图；椭圆只盖住
+    分区顶部的脸和头发（长发会垂到肩/胸，所以纵向取 60% 高度），
+    身体与互动留给底图。没有分割模型时这是最低成本的近似。
+    """
     image = Image.new("L", (width, height), 0)
     draw = ImageDraw.Draw(image)
     x = float(region.get("x") or 0.0)
     y = float(region.get("y") or 0.0)
     width_ratio = float(region.get("w") or 1.0)
     height_ratio = float(region.get("h") or 1.0)
-    draw.rectangle(
+    left = x * width
+    top = y * height
+    box_width = width_ratio * width
+    box_height = height_ratio * height
+    center_x = left + box_width / 2
+    center_y = top + box_height * 0.29
+    radius_x = box_width * 0.48
+    radius_y = box_height * 0.33
+    draw.ellipse(
         [
-            max(0, int(x * width)),
-            max(0, int(y * height)),
-            min(width - 1, int((x + width_ratio) * width) - 1),
-            min(height - 1, int((y + height_ratio) * height) - 1),
+            max(0, center_x - radius_x),
+            max(0, center_y - radius_y),
+            min(width - 1, center_x + radius_x),
+            min(height - 1, center_y + radius_y),
         ],
         fill=255,
     )
-    image = image.filter(ImageFilter.GaussianBlur(max(8, width // 40)))
+    image = image.filter(ImageFilter.GaussianBlur(max(12, width // 50)))
     buffer = io.BytesIO()
     image.save(buffer, format="PNG")
     return buffer.getvalue()
+
+
+def _role_position_labels(count: int) -> list[str]:
+    """按人数给角色分配从左到右的位置词；四人以内用空间锚点，更多不强行锚定。"""
+    if count <= 1:
+        return [""] * count
+    if count == 2:
+        return ["on the left", "on the right"]
+    if count == 3:
+        return ["on the left", "in the center", "on the right"]
+    if count == 4:
+        return ["on the far left", "on the left", "on the right", "on the far right"]
+    return [""] * count
 
 
 def _run_role_pipeline(
@@ -2306,11 +2358,102 @@ def _run_role_pipeline(
     settings: dict,
     regions: list[dict],
     seed: int | None,
+    cancel_event: threading.Event | None = None,
 ) -> dict:
-    """角色模式：先出完整底图，再按角色顺序逐个局部重绘脸和头发。
+    """角色模式默认纯文本一次构图（渔渔 2026-12-12 十：成功即完成）。
 
-    底图负责构图与互动，局部重绘只改身份，避免分区采样把画面切成几块。
+    - text（默认）：纯文本底图，成功即完成，不重绘；
+    - regional（实验）：底图带角色区域条件，不重绘；
+    - inpaint（可选补救）：底图后按角色逐个局部重绘。
     """
+    mode = str(config.DRAW_ROLE_PIPELINE_MODE or "text").strip().lower()
+    if mode not in {"text", "regional", "inpaint"}:
+        mode = "text"
+    if cancel_event is not None and cancel_event.is_set():
+        raise GenerationCancelled("role pipeline cancelled")
+    if mode == "text":
+        # 纯文本模式没有角色分区条件，把各角色外观标签按位置锚定后并入全局提示词：
+        # 位置词用 region 中心点排序分配，避免「哪套外观 → 哪个人」随机分配。
+        ordered_regions = sorted(
+            regions,
+            key=lambda region: float(region.get("x", 0.0))
+            + float(region.get("w", 0.5)) / 2,
+        )
+        position_labels = _role_position_labels(len(ordered_regions))
+        anchored_tags = []
+        for position_label, region in zip(position_labels, ordered_regions):
+            region_text = str(region.get("prompt") or "").strip()
+            if not region_text:
+                continue
+            anchored_tags.append(
+                f"{position_label}, {region_text}" if position_label else region_text
+            )
+        text_prompt = ", ".join([prompt, *anchored_tags])
+        with task_registry.resource_scope(
+            "draw",
+            task_resources.for_kind("draw"),
+            payload={"mode": "role-text"},
+        ):
+            base = _generate_and_record(
+                text_prompt,
+                negative_prompt,
+                settings["width"],
+                settings["height"],
+                settings["steps"],
+                settings["cfg"],
+                model,
+                loras,
+                seed,
+                None,
+                0,
+                0,
+                settings["lora_strength_model"],
+                settings["lora_strength_clip"],
+                settings["lora_strengths"],
+                prompt_document_json=prompt_document_json,
+                cancel_event=cancel_event,
+            )
+        return {
+            **base,
+            "role_pipeline": True,
+            "role_pipeline_mode": mode,
+            "role_applied": 0,
+            "role_failed_regions": [],
+        }
+    if mode == "regional":
+        with task_registry.resource_scope(
+            "draw",
+            task_resources.for_kind("draw"),
+            payload={"mode": "role-regional"},
+        ):
+            base = _generate_and_record(
+                prompt,
+                negative_prompt,
+                settings["width"],
+                settings["height"],
+                settings["steps"],
+                settings["cfg"],
+                model,
+                loras,
+                seed,
+                None,
+                0,
+                0,
+                settings["lora_strength_model"],
+                settings["lora_strength_clip"],
+                settings["lora_strengths"],
+                prompt_document_json=prompt_document_json,
+                character_regions=regions,
+                region_mode=config.DRAW_REGION_MODE,
+                cancel_event=cancel_event,
+            )
+        return {
+            **base,
+            "role_pipeline": True,
+            "role_pipeline_mode": mode,
+            "role_applied": len(regions),
+            "role_failed_regions": [],
+        }
     with task_registry.resource_scope(
         "draw",
         task_resources.for_kind("draw"),
@@ -2333,11 +2476,16 @@ def _run_role_pipeline(
             settings["lora_strength_clip"],
             settings["lora_strengths"],
             prompt_document_json=prompt_document_json,
+            cancel_event=cancel_event,
         )
     current_path = Path(base["saved_path"])
     base_url = f"http://127.0.0.1:{config.BACKEND_PORT}"
     applied = 0
-    for region in regions:
+    failed_regions: list[int] = []
+    retries = max(0, int(config.DRAW_ROLE_INPAINT_FAILED_RETRY))
+    for index, region in enumerate(regions):
+        if cancel_event is not None and cancel_event.is_set():
+            raise GenerationCancelled("role pipeline cancelled")
         data = current_path.read_bytes()
         uploaded = requests.post(
             f"{base_url}/api/draw/inpaint/sources",
@@ -2351,37 +2499,55 @@ def _run_role_pipeline(
             int(upload_info["working_height"]),
             region,
         )
-        created = requests.post(
-            f"{base_url}/api/draw/inpaint/jobs",
-            json={
-                "source_id": upload_info["source_id"],
-                "prompt": str(region.get("prompt") or ""),
-                "negative_prompt": negative_prompt,
-                "mask_base64": base64.b64encode(mask_png).decode("ascii"),
-                "denoise": config.DRAW_ROLE_DENOISE,
-                "count": 1,
-                "steps": settings["steps"],
-                "cfg": settings["cfg"],
-                "seed": seed,
-            },
-            timeout=120,
-        )
-        created.raise_for_status()
-        job_id = created.json()["job_id"]
         job: dict = {}
-        deadline = time.time() + 900
-        while time.time() < deadline:
-            job = requests.get(
-                f"{base_url}/api/draw/inpaint/jobs/{job_id}", timeout=30
-            ).json()
-            if job.get("status") in {"succeeded", "failed", "cancelled"}:
+        for attempt in range(retries + 1):
+            created = requests.post(
+                f"{base_url}/api/draw/inpaint/jobs",
+                json={
+                    "source_id": upload_info["source_id"],
+                    "prompt": str(region.get("prompt") or ""),
+                    "negative_prompt": negative_prompt,
+                    "mask_base64": base64.b64encode(mask_png).decode("ascii"),
+                    "denoise": config.DRAW_ROLE_DENOISE,
+                    "count": 1,
+                    "steps": config.DRAW_ROLE_INPAINT_STEPS,
+                    "cfg": settings["cfg"],
+                    "seed": seed,
+                },
+                timeout=120,
+            )
+            created.raise_for_status()
+            job_id = created.json()["job_id"]
+            job = {}
+            deadline = time.time() + 900
+            while time.time() < deadline:
+                if cancel_event is not None and cancel_event.is_set():
+                    # 停止角色管线时顺手取消后台 inpaint 任务；取消失败不阻断停止
+                    try:
+                        requests.post(
+                            f"{base_url}/api/draw/inpaint/jobs/{job_id}/cancel",
+                            timeout=10,
+                        )
+                    except requests.RequestException:
+                        pass
+                    raise GenerationCancelled("role pipeline cancelled")
+                job = requests.get(
+                    f"{base_url}/api/draw/inpaint/jobs/{job_id}", timeout=30
+                ).json()
+                if job.get("status") in {"succeeded", "failed", "cancelled"}:
+                    break
+                time.sleep(3)
+            if job.get("status") == "succeeded":
                 break
-            time.sleep(3)
+            if attempt < retries:
+                time.sleep(2)
         if job.get("status") != "succeeded":
-            break
+            failed_regions.append(index)
+            continue
         image_url = str((job.get("results") or [{}])[0].get("image_url") or "")
         if not image_url:
-            break
+            failed_regions.append(index)
+            continue
         current_path = config.AI_PRODUCT_DIR / image_url.rsplit("/", 1)[-1]
         applied += 1
     return {
@@ -2390,6 +2556,7 @@ def _run_role_pipeline(
         "image_url": f"/api/images/{current_path.name}",
         "role_pipeline": True,
         "role_applied": applied,
+        "role_failed_regions": failed_regions,
     }
 
 
@@ -2406,49 +2573,73 @@ def draw(payload: dict = Body(...)):
     _validate_lora_compatibility(single_loras)
     settings = _parse_draw_settings(payload, model)
     role_regions = _normalize_character_regions(payload.get("character_regions"))
-    if payload.get("role_mode") and role_regions and len(role_regions) >= 2:
-        raw_seed = payload.get("seed")
-        try:
-            seed_value = int(raw_seed) if raw_seed not in (None, "") else None
-        except (TypeError, ValueError):
-            seed_value = None
-        return _run_role_pipeline(
-            prompt,
-            negative_prompt,
-            prompt_document_json,
-            model,
-            single_loras,
-            settings,
-            role_regions,
-            seed_value,
-        )
-    with task_registry.resource_scope(
-        "draw",
-        task_resources.for_kind("draw"),
-        payload={"mode": "single"},
-    ):
-        result = _generate_and_record(
-            prompt,
-            negative_prompt,
-            settings["width"],
-            settings["height"],
-            settings["steps"],
-            settings["cfg"],
-            model,
-            single_loras,
-            payload.get("seed"),
-            None,
-            0,
-            0,
-            settings["lora_strength_model"],
-            settings["lora_strength_clip"],
-            settings["lora_strengths"],
-            prompt_document_json=prompt_document_json,
-            character_regions=_normalize_character_regions(payload.get("character_regions")),
-            region_base_strength=settings["region_base_strength"],
-            region_mode=settings["region_mode"],
-        )
-    return result
+    request_id = str(payload.get("request_id") or "").strip()
+    role_cancel: threading.Event | None = None
+    if request_id and ROLE_REQUEST_ID_RE.match(request_id):
+        role_cancel = threading.Event()
+        with ROLE_DRAW_LOCK:
+            ROLE_DRAW_CANCELS[request_id] = role_cancel
+    try:
+        if payload.get("role_mode") and role_regions and len(role_regions) >= 2:
+            raw_seed = payload.get("seed")
+            try:
+                seed_value = int(raw_seed) if raw_seed not in (None, "") else None
+            except (TypeError, ValueError):
+                seed_value = None
+            return _run_role_pipeline(
+                prompt,
+                negative_prompt,
+                prompt_document_json,
+                model,
+                single_loras,
+                settings,
+                role_regions,
+                seed_value,
+                cancel_event=role_cancel,
+            )
+        with task_registry.resource_scope(
+            "draw",
+            task_resources.for_kind("draw"),
+            payload={"mode": "single"},
+        ):
+            result = _generate_and_record(
+                prompt,
+                negative_prompt,
+                settings["width"],
+                settings["height"],
+                settings["steps"],
+                settings["cfg"],
+                model,
+                single_loras,
+                payload.get("seed"),
+                None,
+                0,
+                0,
+                settings["lora_strength_model"],
+                settings["lora_strength_clip"],
+                settings["lora_strengths"],
+                prompt_document_json=prompt_document_json,
+                character_regions=_normalize_character_regions(payload.get("character_regions")),
+                region_base_strength=settings["region_base_strength"],
+                region_mode=settings["region_mode"],
+                cancel_event=role_cancel,
+            )
+        return result
+    finally:
+        if request_id:
+            with ROLE_DRAW_LOCK:
+                ROLE_DRAW_CANCELS.pop(request_id, None)
+
+
+@router.post("/api/draw/cancel/{request_id}")
+def cancel_role_draw(request_id: str):
+    """停止角色模式串行生成：置位取消标记，后端在当前步骤后中断。"""
+    with ROLE_DRAW_LOCK:
+        event = ROLE_DRAW_CANCELS.get(request_id)
+    if event is None:
+        raise HTTPException(status_code=404, detail="没有正在运行的任务")
+    event.set()
+    return {"ok": True, "request_id": request_id}
 
 
 # ---------------------------------------------------------------------------
