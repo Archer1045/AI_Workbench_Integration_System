@@ -14,6 +14,7 @@ for path in (ROOT / "rag_knowledge_base", ROOT / "agent"):
 
 from prompt_agent import POSE_PRESETS
 import routers.draw as draw_module
+from drawing import base as draw_base, review as draw_review
 from routers.draw import MAX_GROUP_CANDIDATES, _expected_count
 
 
@@ -330,7 +331,7 @@ def test_review_image_accepts_crop_overcount_from_split_boundary(
     image_path = tmp_path / "candidate.png"
     image_path.write_bytes(b"fake-png")
     monkeypatch.setattr(
-        draw_module,
+        draw_review,
         "_encode_region_images",
         lambda _: {"left": "left-image", "right": "right-image"},
     )
@@ -369,11 +370,11 @@ def test_review_image_rejects_crop_undercount(monkeypatch, tmp_path: Path) -> No
         return 1, "", {}
 
     monkeypatch.setattr(
-        draw_module,
+        draw_review,
         "_encode_region_images",
         lambda _: {"left": "left-image", "right": "right-image"},
     )
-    monkeypatch.setattr(draw_module, "_independent_count", fake_count)
+    monkeypatch.setattr(draw_review, "_independent_count", fake_count)
     monkeypatch.setattr(
         draw_module.requests,
         "post",
@@ -404,11 +405,11 @@ def test_review_image_keeps_crop_errors_advisory(monkeypatch, tmp_path: Path) ->
         return None, "inconsistent_count", {}
 
     monkeypatch.setattr(
-        draw_module,
+        draw_review,
         "_encode_region_images",
         lambda _: {"left": "left-image", "right": "right-image"},
     )
-    monkeypatch.setattr(draw_module, "_independent_count", fake_count)
+    monkeypatch.setattr(draw_review, "_independent_count", fake_count)
     monkeypatch.setattr(
         draw_module.requests,
         "post",
@@ -611,12 +612,12 @@ def test_review_image_uses_preprocessed_counter_image(
     image_path = tmp_path / "candidate.png"
     image_path.write_bytes(b"fake-png")
     monkeypatch.setattr(
-        draw_module,
+        draw_review,
         "_encode_counter_image",
         lambda _: "counter-image",
     )
     monkeypatch.setattr(
-        draw_module,
+        draw_review,
         "_encode_region_images",
         lambda _: {"left": "left-image", "right": "right-image"},
     )
@@ -801,8 +802,8 @@ def test_people_guard_retries_with_new_seed_and_strengthened_prompt(monkeypatch)
             "seed": kwargs["seed"],
         }
 
-    monkeypatch.setattr(draw_module, "generate", fake_generate)
-    monkeypatch.setattr(draw_module, "_maybe_visual_review", lambda *_: next(reviews))
+    monkeypatch.setattr(draw_base, "generate", fake_generate)
+    monkeypatch.setattr(draw_review, "_maybe_visual_review", lambda *_: next(reviews))
     monkeypatch.setattr(draw_module.random, "randint", lambda *_: next(seeds))
     seeds = iter([777, 888])
 
@@ -871,8 +872,8 @@ def test_people_guard_returns_best_failed_candidate_when_all_fail(monkeypatch) -
             "seed": kwargs["seed"],
         }
 
-    monkeypatch.setattr(draw_module, "generate", fake_generate)
-    monkeypatch.setattr(draw_module, "_maybe_visual_review", lambda *_: next(reviews))
+    monkeypatch.setattr(draw_base, "generate", fake_generate)
+    monkeypatch.setattr(draw_review, "_maybe_visual_review", lambda *_: next(reviews))
     monkeypatch.setattr(draw_module.random, "randint", lambda *_: next(seeds))
 
     result, review, guard = draw_module._generate_with_people_guard(
@@ -909,8 +910,8 @@ def test_people_guard_skips_retry_when_expected_count_unknown(monkeypatch) -> No
             "seed": kwargs["seed"],
         }
 
-    monkeypatch.setattr(draw_module, "generate", fake_generate)
-    monkeypatch.setattr(draw_module, "_maybe_visual_review", lambda *_: review)
+    monkeypatch.setattr(draw_base, "generate", fake_generate)
+    monkeypatch.setattr(draw_review, "_maybe_visual_review", lambda *_: review)
 
     result, returned_review, guard = draw_module._generate_with_people_guard(
         **_guard_args("multiple people lined up, group sex")
@@ -967,8 +968,8 @@ def test_generation_error_retry_does_not_count_as_people_guard_retry(monkeypatch
             "seed": kwargs["seed"],
         }
 
-    monkeypatch.setattr(draw_module, "generate", fake_generate)
-    monkeypatch.setattr(draw_module, "_maybe_visual_review", lambda *_: next(reviews))
+    monkeypatch.setattr(draw_base, "generate", fake_generate)
+    monkeypatch.setattr(draw_review, "_maybe_visual_review", lambda *_: next(reviews))
     monkeypatch.setattr(draw_module.random, "randint", lambda *_: next(seeds))
     monkeypatch.setattr(draw_module.time, "sleep", lambda *_: None)
 
@@ -1044,8 +1045,8 @@ def test_people_guard_retries_when_group_pose_or_action_mismatch(monkeypatch) ->
             "seed": kwargs["seed"],
         }
 
-    monkeypatch.setattr(draw_module, "generate", fake_generate)
-    monkeypatch.setattr(draw_module, "_maybe_visual_review", lambda *_: next(reviews))
+    monkeypatch.setattr(draw_base, "generate", fake_generate)
+    monkeypatch.setattr(draw_review, "_maybe_visual_review", lambda *_: next(reviews))
     monkeypatch.setattr(draw_module.random, "randint", lambda *_: next(seeds))
 
     result, review, guard = draw_module._generate_with_people_guard(
@@ -1126,8 +1127,8 @@ def test_multiple_same_triggers_retry_and_passes_after_clean_candidate(monkeypat
             "seed": kwargs["seed"],
         }
 
-    monkeypatch.setattr(draw_module, "generate", fake_generate)
-    monkeypatch.setattr(draw_module, "_maybe_visual_review", lambda *_: next(reviews))
+    monkeypatch.setattr(draw_base, "generate", fake_generate)
+    monkeypatch.setattr(draw_review, "_maybe_visual_review", lambda *_: next(reviews))
     monkeypatch.setattr(draw_module.random, "randint", lambda *_: next(seeds))
 
     result, review, guard = draw_module._generate_with_people_guard(
@@ -1189,8 +1190,8 @@ def test_multiple_same_keeps_guard_failed_when_retry_is_still_dirty(monkeypatch)
             "seed": kwargs["seed"],
         }
 
-    monkeypatch.setattr(draw_module, "generate", fake_generate)
-    monkeypatch.setattr(draw_module, "_maybe_visual_review", lambda *_: next(reviews))
+    monkeypatch.setattr(draw_base, "generate", fake_generate)
+    monkeypatch.setattr(draw_review, "_maybe_visual_review", lambda *_: next(reviews))
     monkeypatch.setattr(draw_module.random, "randint", lambda *_: next(seeds))
 
     _, review, guard = draw_module._generate_with_people_guard(
@@ -1251,8 +1252,8 @@ def test_group_candidates_pick_highest_quality_and_delete_rejected(
             "seed": kwargs["seed"],
         }
 
-    monkeypatch.setattr(draw_module, "generate", fake_generate)
-    monkeypatch.setattr(draw_module, "_maybe_visual_review", lambda *_: next(reviews))
+    monkeypatch.setattr(draw_base, "generate", fake_generate)
+    monkeypatch.setattr(draw_review, "_maybe_visual_review", lambda *_: next(reviews))
     monkeypatch.setattr(draw_module.random, "randint", lambda *_: next(seeds))
 
     result, review, guard = draw_module._generate_with_people_guard(
@@ -1314,8 +1315,8 @@ def test_invalid_review_candidate_cannot_beat_valid_candidate(monkeypatch) -> No
             "seed": kwargs["seed"],
         }
 
-    monkeypatch.setattr(draw_module, "generate", fake_generate)
-    monkeypatch.setattr(draw_module, "_maybe_visual_review", lambda *_: next(reviews))
+    monkeypatch.setattr(draw_base, "generate", fake_generate)
+    monkeypatch.setattr(draw_review, "_maybe_visual_review", lambda *_: next(reviews))
     monkeypatch.setattr(draw_module.random, "randint", lambda *_: next(seeds))
 
     result, review, guard = draw_module._generate_with_people_guard(
@@ -1374,8 +1375,8 @@ def test_all_group_candidates_fail_returns_best_failed_candidate(monkeypatch) ->
             "seed": kwargs["seed"],
         }
 
-    monkeypatch.setattr(draw_module, "generate", fake_generate)
-    monkeypatch.setattr(draw_module, "_maybe_visual_review", lambda *_: next(reviews))
+    monkeypatch.setattr(draw_base, "generate", fake_generate)
+    monkeypatch.setattr(draw_review, "_maybe_visual_review", lambda *_: next(reviews))
     monkeypatch.setattr(draw_module.random, "randint", lambda *_: next(seeds))
 
     result, review, guard = draw_module._generate_with_people_guard(
@@ -1412,8 +1413,8 @@ def test_non_group_prompt_uses_single_candidate(monkeypatch) -> None:
             "seed": kwargs["seed"],
         }
 
-    monkeypatch.setattr(draw_module, "generate", fake_generate)
-    monkeypatch.setattr(draw_module, "_maybe_visual_review", lambda *_: review)
+    monkeypatch.setattr(draw_base, "generate", fake_generate)
+    monkeypatch.setattr(draw_review, "_maybe_visual_review", lambda *_: review)
 
     result, returned_review, guard = draw_module._generate_with_people_guard(
         **_guard_args("1girl, 1boy, standing together")
@@ -1462,8 +1463,8 @@ def test_people_guard_expected_prefers_region_count(monkeypatch) -> None:
         calls.append(kwargs)
         return {"saved_path": "x.png", "seed": 1}
 
-    monkeypatch.setattr(draw_module, "_generate_with_error_retries", fake_generate)
-    monkeypatch.setattr(draw_module, "_maybe_visual_review", lambda *a, **k: None)
+    monkeypatch.setattr(draw_base, "_generate_with_error_retries", fake_generate)
+    monkeypatch.setattr(draw_review, "_maybe_visual_review", lambda *a, **k: None)
     regions = [
         {"prompt": "girl A", "x": 0.0, "y": 0.0, "w": 0.5, "h": 1.0},
         {"prompt": "girl B", "x": 0.5, "y": 0.0, "w": 0.5, "h": 1.0},

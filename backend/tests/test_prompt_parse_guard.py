@@ -7,6 +7,7 @@ import prompt_agent
 import task_registry
 import task_resources
 from routers import draw as draw_module
+from routers import draw_models as draw_models_module
 from routers import prompt as prompt_module
 
 
@@ -134,7 +135,7 @@ def test_lora_purpose_uses_anima_metadata():
 
 def test_get_loras_preserves_purpose_fields(client, monkeypatch):
     monkeypatch.setattr(
-        draw_module,
+        draw_models_module,
         "list_loras",
         lambda: [
             {

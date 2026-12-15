@@ -14,6 +14,8 @@ import comfy_worker
 import task_registry
 import task_resources
 from routers import draw as draw_router
+from drawing import base as draw_base, inpaint as draw_inpaint
+from routers import draw_inpaint as draw_inpaint_router
 
 
 def _png_bytes(size=(128, 96), color=(20, 40, 60)) -> bytes:
@@ -32,11 +34,11 @@ def _mask_b64(size=(128, 96)) -> str:
 
 
 def _patch_inpaint_paths(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(draw_router, "INPAINT_SOURCE_DIR", tmp_path / "sources")
-    monkeypatch.setattr(draw_router, "INPAINT_MASK_DIR", tmp_path / "masks")
-    monkeypatch.setattr(draw_router, "AI_PRODUCT_DIR", tmp_path / "AIproduct")
+    monkeypatch.setattr(draw_inpaint, "INPAINT_SOURCE_DIR", tmp_path / "sources")
+    monkeypatch.setattr(draw_inpaint, "INPAINT_MASK_DIR", tmp_path / "masks")
+    monkeypatch.setattr(draw_inpaint, "AI_PRODUCT_DIR", tmp_path / "AIproduct")
     monkeypatch.setattr(config, "COMFY_INPUT_DIR", tmp_path / "comfy_input")
-    monkeypatch.setattr(draw_router, "translate_text", lambda text: text)
+    monkeypatch.setattr(draw_inpaint, "translate_text", lambda text: text)
 
 
 def test_inpaint_source_upload_and_preview(client, tmp_path, monkeypatch) -> None:
@@ -58,10 +60,10 @@ def test_inpaint_source_upload_and_preview(client, tmp_path, monkeypatch) -> Non
 
 def test_inpaint_job_records_lineage(client, tmp_path, monkeypatch) -> None:
     _patch_inpaint_paths(tmp_path, monkeypatch)
-    monkeypatch.setattr(draw_router, "_validate_model", lambda model: "test.safetensors")
-    monkeypatch.setattr(draw_router, "_validate_lora_compatibility", lambda loras: None)
+    monkeypatch.setattr(draw_base, "_validate_model", lambda model: "test.safetensors")
+    monkeypatch.setattr(draw_base, "_validate_lora_compatibility", lambda loras: None)
     monkeypatch.setattr(
-        draw_router,
+        draw_inpaint,
         "generate_inpaint",
         lambda **kwargs: {
             "saved_path": str(tmp_path / "candidate.png"),
@@ -114,13 +116,13 @@ def test_inpaint_job_records_lineage(client, tmp_path, monkeypatch) -> None:
         assert record["mask_image_path"].endswith("_mask.png")
         assert json.loads(record["edit_params_json"])["source_id"] == source["source_id"]
     finally:
-        draw_router.INPAINT_JOBS.pop(job_id, None)
+        draw_inpaint.INPAINT_JOBS.pop(job_id, None)
 
 
 def test_inpaint_rejects_mask_with_wrong_size(client, tmp_path, monkeypatch) -> None:
     _patch_inpaint_paths(tmp_path, monkeypatch)
-    monkeypatch.setattr(draw_router, "_validate_model", lambda model: "test.safetensors")
-    monkeypatch.setattr(draw_router, "_validate_lora_compatibility", lambda loras: None)
+    monkeypatch.setattr(draw_base, "_validate_model", lambda model: "test.safetensors")
+    monkeypatch.setattr(draw_base, "_validate_lora_compatibility", lambda loras: None)
     source = client.post(
         "/api/draw/inpaint/sources",
         files={"file": ("source.png", _png_bytes(), "image/png")},
@@ -141,14 +143,14 @@ def test_inpaint_rejects_mask_with_wrong_size(client, tmp_path, monkeypatch) -> 
 
 def test_inpaint_cancel_stops_running_candidate(client, tmp_path, monkeypatch) -> None:
     _patch_inpaint_paths(tmp_path, monkeypatch)
-    monkeypatch.setattr(draw_router, "_validate_model", lambda model: "test.safetensors")
-    monkeypatch.setattr(draw_router, "_validate_lora_compatibility", lambda loras: None)
+    monkeypatch.setattr(draw_base, "_validate_model", lambda model: "test.safetensors")
+    monkeypatch.setattr(draw_base, "_validate_lora_compatibility", lambda loras: None)
 
     def fake_generate(**kwargs):
         kwargs["cancel_event"].wait(2)
         raise comfy_worker.GenerationCancelled("cancelled")
 
-    monkeypatch.setattr(draw_router, "generate_inpaint", fake_generate)
+    monkeypatch.setattr(draw_inpaint, "generate_inpaint", fake_generate)
     source = client.post(
         "/api/draw/inpaint/sources",
         files={"file": ("source.png", _png_bytes(), "image/png")},
@@ -177,15 +179,15 @@ def test_inpaint_cancel_stops_running_candidate(client, tmp_path, monkeypatch) -
         assert status["status"] == "cancelled"
         assert status["error"]["code"] == "CANCELLED"
     finally:
-        draw_router.INPAINT_JOBS.pop(job_id, None)
+        draw_inpaint.INPAINT_JOBS.pop(job_id, None)
 
 
 def test_inpaint_accepts_an_existing_image_record_as_source(client, tmp_path, monkeypatch) -> None:
     _patch_inpaint_paths(tmp_path, monkeypatch)
-    monkeypatch.setattr(draw_router, "_validate_model", lambda model: "test.safetensors")
-    monkeypatch.setattr(draw_router, "_validate_lora_compatibility", lambda loras: None)
+    monkeypatch.setattr(draw_base, "_validate_model", lambda model: "test.safetensors")
+    monkeypatch.setattr(draw_base, "_validate_lora_compatibility", lambda loras: None)
     monkeypatch.setattr(
-        draw_router,
+        draw_inpaint,
         "generate_inpaint",
         lambda **kwargs: {
             "saved_path": str(tmp_path / "candidate.png"),
@@ -249,20 +251,20 @@ def test_inpaint_accepts_an_existing_image_record_as_source(client, tmp_path, mo
         result = database.get_draw_image(result_id)
         assert result["source_record_id"] == record_id
     finally:
-        draw_router.INPAINT_JOBS.pop(job_id, None)
+        draw_inpaint.INPAINT_JOBS.pop(job_id, None)
 
 
 def test_inpaint_failure_marks_task_error_and_releases_resources(
     client, tmp_path, monkeypatch
 ) -> None:
     _patch_inpaint_paths(tmp_path, monkeypatch)
-    monkeypatch.setattr(draw_router, "_validate_model", lambda model: "test.safetensors")
-    monkeypatch.setattr(draw_router, "_validate_lora_compatibility", lambda loras: None)
+    monkeypatch.setattr(draw_base, "_validate_model", lambda model: "test.safetensors")
+    monkeypatch.setattr(draw_base, "_validate_lora_compatibility", lambda loras: None)
 
     def fail_generate(**kwargs):
         raise RuntimeError("synthetic ComfyUI failure")
 
-    monkeypatch.setattr(draw_router, "generate_inpaint", fail_generate)
+    monkeypatch.setattr(draw_inpaint, "generate_inpaint", fail_generate)
     source = client.post(
         "/api/draw/inpaint/sources",
         files={"file": ("source.png", _png_bytes(), "image/png")},
@@ -290,4 +292,4 @@ def test_inpaint_failure_marks_task_error_and_releases_resources(
         assert task_registry.get("draw", job_id)["status"] == "error"
         assert task_resources.list_job_claims(job_id, active_only=True) == []
     finally:
-        draw_router.INPAINT_JOBS.pop(job_id, None)
+        draw_inpaint.INPAINT_JOBS.pop(job_id, None)
