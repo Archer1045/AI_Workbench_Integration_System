@@ -14,6 +14,7 @@ from PIL import Image
 import comfy_worker
 import config
 import database
+import db.core as db_core
 import preset_asset_pipeline as pipeline
 import preset_asset_service as service
 import preset_registry
@@ -133,7 +134,7 @@ def _wait_until(predicate, timeout: float = 8.0) -> None:
 def workshop(tmp_path, monkeypatch):
     project_root = tmp_path / "project"
     managed_root = tmp_path / "managed"
-    monkeypatch.setattr(database, "DB_PATH", tmp_path / "workshop.db")
+    monkeypatch.setattr(db_core, "DB_PATH", tmp_path / "workshop.db")
     monkeypatch.setattr(config, "PROJECT_ROOT", project_root)
     monkeypatch.setattr(config, "PRESET_ASSET_ROOT", managed_root)
     monkeypatch.setattr(pipeline, "_AI_ACTIVE", False)

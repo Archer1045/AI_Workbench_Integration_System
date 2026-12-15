@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import database
+import db.core as db_core
 import task_state
 import auto_shutdown
 
 
 def _reset(tmp_path, monkeypatch):
-    monkeypatch.setattr(database, "DB_PATH", tmp_path / "auto_shutdown_test.db")
+    monkeypatch.setattr(db_core, "DB_PATH", tmp_path / "auto_shutdown_test.db")
     monkeypatch.setattr(task_state, "running_tasks", lambda: [])
     database.init_db()
     auto_shutdown.update_settings({"enabled": False, "delay_seconds": 60})

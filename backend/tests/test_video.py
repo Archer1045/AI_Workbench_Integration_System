@@ -4,13 +4,14 @@ from __future__ import annotations
 import json
 
 import database
+import db.core as db_core
 import task_registry
 import task_resources
 import video_worker
 
 
 def _fresh_db(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(database, "DB_PATH", tmp_path / "video_test.db")
+    monkeypatch.setattr(db_core, "DB_PATH", tmp_path / "video_test.db")
     with database.get_connection() as conn:
         conn.executescript(database._SCHEMA)
 

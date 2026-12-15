@@ -9,6 +9,7 @@ import pytest
 
 import config
 import database
+import db.core as db_core
 import task_resources
 from game_assistant import battle_plan as plan_mod
 from game_assistant import battle_runner as runner_mod
@@ -16,7 +17,7 @@ from game_assistant import device_lease
 
 
 def _init(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(database, "DB_PATH", tmp_path / "lease.db")
+    monkeypatch.setattr(db_core, "DB_PATH", tmp_path / "lease.db")
     database.init_db()
 
 

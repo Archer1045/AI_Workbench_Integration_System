@@ -49,9 +49,10 @@ def client(tmp_path, monkeypatch):
     import auto_shutdown
     import app as app_module
     import database
+    import db.core as db_core
     import services
 
-    monkeypatch.setattr(database, "DB_PATH", tmp_path / "test_studio.db")
+    monkeypatch.setattr(db_core, "DB_PATH", tmp_path / "test_studio.db")
     monkeypatch.setattr(auto_shutdown, "_executor", lambda: None)
     monkeypatch.setattr(auto_shutdown, "start_watcher", lambda: None)
     monkeypatch.setattr(services, "start_supervisor", lambda: None)

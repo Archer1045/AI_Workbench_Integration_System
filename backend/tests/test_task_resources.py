@@ -8,12 +8,13 @@ from pathlib import Path
 import pytest
 
 import database
+import db.core as db_core
 import task_registry
 import task_resources
 
 
 def _init(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(database, "DB_PATH", tmp_path / "task_resources.db")
+    monkeypatch.setattr(db_core, "DB_PATH", tmp_path / "task_resources.db")
     database.init_db()
 
 
@@ -250,14 +251,15 @@ def test_repeated_claim_from_same_job_does_not_conflict_with_itself(
 
 def test_resource_claims_are_atomic_across_processes(tmp_path, monkeypatch):
     db_path = tmp_path / "multi_process_resources.db"
-    monkeypatch.setattr(database, "DB_PATH", db_path)
+    monkeypatch.setattr(db_core, "DB_PATH", db_path)
     database.init_db()
     script = """
 import sys
 from pathlib import Path
 
 import database
-database.DB_PATH = Path(sys.argv[1])
+import db.core as db_core
+db_core.DB_PATH = Path(sys.argv[1])
 
 import task_resources
 

@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import database
+import db.core as db_core
 import task_registry
 
 
 def test_register_update_finish(tmp_path, monkeypatch):
-    monkeypatch.setattr(database, "DB_PATH", tmp_path / "registry_test.db")
+    monkeypatch.setattr(db_core, "DB_PATH", tmp_path / "registry_test.db")
     database.init_db()
     task_registry.register("draw", "draw-1", total=3)
     running = task_registry.running_tasks()
@@ -20,7 +21,7 @@ def test_register_update_finish(tmp_path, monkeypatch):
 
 
 def test_restore_interrupted_marks_running(tmp_path, monkeypatch):
-    monkeypatch.setattr(database, "DB_PATH", tmp_path / "registry_restore_test.db")
+    monkeypatch.setattr(db_core, "DB_PATH", tmp_path / "registry_restore_test.db")
     database.init_db()
     task_registry.register("caption", "cap-1")
     task_registry.restore_interrupted()

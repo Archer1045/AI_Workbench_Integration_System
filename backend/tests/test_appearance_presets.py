@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 
 import database
+import db.core as db_core
 
 
 def _create_preset(client, preset_id: str = "test_appearance_preset"):
@@ -106,7 +107,7 @@ def test_migration_backfills_identity_tags_without_guessing_visual_tags(
     tmp_path,
     monkeypatch,
 ):
-    monkeypatch.setattr(database, "DB_PATH", tmp_path / "identity_migration.db")
+    monkeypatch.setattr(db_core, "DB_PATH", tmp_path / "identity_migration.db")
     with database.get_connection() as conn:
         conn.execute(
             """

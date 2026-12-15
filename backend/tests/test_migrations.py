@@ -4,10 +4,11 @@ from __future__ import annotations
 import json
 
 import database
+import db.core as db_core
 
 
 def _fresh_db(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(database, "DB_PATH", tmp_path / "migration_test.db")
+    monkeypatch.setattr(db_core, "DB_PATH", tmp_path / "migration_test.db")
     with database.get_connection() as conn:
         conn.executescript(database._SCHEMA)
 
@@ -250,7 +251,7 @@ def test_background_job_crud(tmp_path, monkeypatch):
 
 
 def test_inpaint_migration_upgrades_legacy_tables(tmp_path, monkeypatch):
-    monkeypatch.setattr(database, "DB_PATH", tmp_path / "legacy.db")
+    monkeypatch.setattr(db_core, "DB_PATH", tmp_path / "legacy.db")
     with database.get_connection() as conn:
         conn.executescript(
             """
@@ -266,7 +267,7 @@ def test_inpaint_migration_upgrades_legacy_tables(tmp_path, monkeypatch):
 
 
 def test_character_outfit_migration_upgrades_legacy_table(tmp_path, monkeypatch):
-    monkeypatch.setattr(database, "DB_PATH", tmp_path / "legacy_character_presets.db")
+    monkeypatch.setattr(db_core, "DB_PATH", tmp_path / "legacy_character_presets.db")
     with database.get_connection() as conn:
         conn.executescript(
             """
@@ -314,7 +315,7 @@ def test_migration_033_upgrades_existing_v32_table_before_indexes(
     tmp_path,
     monkeypatch,
 ):
-    monkeypatch.setattr(database, "DB_PATH", tmp_path / "v32_upgrade.db")
+    monkeypatch.setattr(db_core, "DB_PATH", tmp_path / "v32_upgrade.db")
     with database.get_connection() as conn:
         conn.executescript(
             """
@@ -380,7 +381,7 @@ def test_character_visual_correction_migration_upgrades_stale_rows(
     tmp_path,
     monkeypatch,
 ):
-    monkeypatch.setattr(database, "DB_PATH", tmp_path / "visual_corrections.db")
+    monkeypatch.setattr(db_core, "DB_PATH", tmp_path / "visual_corrections.db")
     with database.get_connection() as conn:
         conn.executescript(database._SCHEMA)
         stale = {

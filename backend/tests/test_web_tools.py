@@ -6,6 +6,7 @@ import pytest
 
 import config
 import database
+import db.core as db_core
 from web_tools import (
     SearchResult,
     WebToolsError,
@@ -26,7 +27,7 @@ class _Response:
 
 
 def _service(tmp_path: Path, monkeypatch) -> WebToolsService:
-    monkeypatch.setattr(database, "DB_PATH", tmp_path / "test.db")
+    monkeypatch.setattr(db_core, "DB_PATH", tmp_path / "test.db")
     monkeypatch.setattr(config, "WEB_TOOLS_CACHE_DIR", tmp_path / "cache")
     monkeypatch.setattr(config, "WEB_TOOLS_EVENTS_PATH", tmp_path / "events.jsonl")
     monkeypatch.setattr(config, "WEB_TOOLS_SECRETS_PATH", tmp_path / "secrets.json")
