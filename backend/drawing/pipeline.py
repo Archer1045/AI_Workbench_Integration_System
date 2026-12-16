@@ -17,7 +17,7 @@ import task_registry
 import task_resources
 from comfy_worker import GenerationCancelled
 from routers.chat import translate_text
-from . import base, guard
+from . import base, guard as people_guard
 
 
 BATCH_JOBS: dict[str, dict] = {}
@@ -86,7 +86,7 @@ def _generate_and_record(
     )
     started = time.time()
     try:
-        result, review, guard = guard._generate_with_people_guard(
+        result, review, guard = people_guard._generate_with_people_guard(
             prompt,
             negative_prompt,
             width,
